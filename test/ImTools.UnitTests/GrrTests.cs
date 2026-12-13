@@ -21,6 +21,23 @@ public class GrrTests
     }
 
     [Test]
+    public void Grr_biased_index_maps_every_slot_to_a_unique_place()
+    {
+        var g = default(Grr<int>);
+        g.Init(16);
+        for (var s = 0; s < 4; s++)
+            g.DoubleCapacity();
+
+        Assert.AreEqual(5, g.SegmentCount);
+        Assert.AreEqual(16 * 31, g.Capacity);
+
+        for (var i = 0; i < g.Capacity; i++)
+            g.GetSurePresentRef(i) = i + 1;
+        for (var i = 0; i < g.Capacity; i++)
+            Assert.AreEqual(i + 1, g.GetSurePresentRef(i));
+    }
+
+    [Test]
     public void Init_uses_min_capacity_16()
     {
         var g = NewGrr(0);
