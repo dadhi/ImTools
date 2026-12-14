@@ -23,8 +23,24 @@
             <![CDATA[
 ## v5.0.0 Major release
 
-- Added SmallMap, SmallList and the friends 
-- Removed net7.0 target
+### Breaking changes
+
+- `SmallMap4<K, V, TEq, TEntries>` (4 type parameters) is replaced by `SmallMap4<K, V, TEq>` (3 type parameters, backed by stable-ref `Grr<T>` by default). Use `SmallMap<K, SmallMap.Entry<K, V>, TEq, Stack4<SmallMap.Entry<K, V>>, TEntries>`, `SmallMapSingleArray`, or `SmallMap16SingleArray` when custom or single-array backing storage is needed.
+- Moved experimental `HSmallMap` out of `ImTools` into tests.
+- Updated target frameworks to `net11.0;net10.0;net8.0;net472;netstandard2.1` (added `net10.0` and `net11.0`, removed `net7.0`).
+
+### New features & unified source of truth
+
+- Unified `SmallMap` / `SmallMap4/8/16` / `SmallSet` / `SmallSet4/8/16` with 32-bit Robin Hood metadata (5 probe bits + 27 hash/index bits), SIMD (`Vector256`/`Vector128`) inline stack lookup, `TryAdd`/`TryRemove(key, out value)`/`GetSurePresentEntryRef`, and `Grr<T>` stable-reference segmented storage (zero entry copying on resize).
+- Added `Grr<T>` and `SmallGrr<T, TStack>` (branchless O(1) segmented growable array with stable `ref` across growth), `SmallList<T>`, `SmallList2/4/8/16<T>` (with zero-alloc `Sort<TCompare>`, `FilterInPlace`, `Contains`, `Truncate`, `CopyToArray`), `Stack0/2/4/8/16/32<T>`, and `ProvidedArrayPool<T, TClearItems>`.
+- Unified `ImHashMap` and `PartitionedHashMap` key equality on `IEq<K>` (zero generic virtual calls, preserving 100% of existing `*ByReferenceEquals` / default public APIs while enabling custom `TEq` comparers such as `StringEq`, `StringIgnoreCaseEq`, `EquatableEq<K>`, `RefEq<K>`, `ObjectRefEq<K>`, `LongEq`, `UIntEq`, `GoldenIntEq`, `UShortEq`).
+- Coalesced helpers from `FastExpressionCompiler` and `DryIoc` (`MatchOp`/`IsOp`/`MapOp`/`StVal`, `ArrayTools`, `Ref.Swap`, `ImHashMap.ForEach`/`AddOrUpdate<K, V, R>`, `EntryWithHash`) into named `#region` blocks with `BuildScripts/SyncImToolsSlice.ps1` for downstream slicing.
+
+### Performance & bug fixes
+
+- `ImHashMap` & `PartitionedHashMap`: 1.3x–3.1x faster lookups with zero extra allocations (binary search on `Leaf5*`, single hash load in `Branch2*`/`Branch3*`, devirtualized `Branch2Plus.GetEntryOrNull`, exact `KVEntry` and reference-equality fast paths).
+- Fixed `PartitionedHashMap.AddOrUpdate` forwarding `partHashMask` and `RefAddOrKeepPart` keeping existing values instead of overwriting.
+- Fixed saturated-probe-31 Robin Hood ordering under extreme hash collisions and `GoldenIntEq` bit selection.
 
 
 ## v4.0.0 Major release

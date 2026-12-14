@@ -15,7 +15,7 @@ public class GrrVsGrrPowerOf2Benchmarks
 
     private int[] _indices = null!;
     private Grr<int> _grr;
-    private GrrPowerOf2<int, Stack8<int[]>> _grr2;
+    private GrrPowerOf2<int, FastExpressionCompiler.ImTools.Stack8<int[]>> _grr2;
 
     [GlobalSetup]
     public void Setup()

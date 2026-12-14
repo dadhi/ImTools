@@ -16,6 +16,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="HashVsImHashMap.cs" />
+    <Compile Include="..\..\test\ImTools.UnitTests\Playground\HSmallMap.cs" Link="HSmallMap.cs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="BenchmarkDotNet" Version="0.15.8" />
