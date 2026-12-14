@@ -19,8 +19,8 @@ public class SmallGrrVsSmallListBenchmarks
     public int Count;
 
     private int[] _indices = null!;
-    private SmallList<int, Stack8<int>> _smallList;
-    private SmallGrrPowerOf2<int, Stack8<int>, Stack8<int[]>> _smallGrr;
+    private FastExpressionCompiler.ImTools.SmallList<int, FastExpressionCompiler.ImTools.Stack8<int>> _smallList;
+    private SmallGrrPowerOf2<int, FastExpressionCompiler.ImTools.Stack8<int>, FastExpressionCompiler.ImTools.Stack8<int[]>> _smallGrr;
 
     [GlobalSetup]
     public void Setup()

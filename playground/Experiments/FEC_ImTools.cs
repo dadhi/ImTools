@@ -578,7 +578,7 @@ public struct SmallList<T, TStack> : IEnumerable<T>
             return ref Stack.GetSurePresentRef(index);
 
         Debug.Assert(Rest != null);
-        return ref Rest[index - stackCap];
+        return ref Rest.GetSurePresentRef(index - stackCap);
     }
 
     /// <summary>Appends the default item to the end of the list and returns the reference to it.</summary>
@@ -694,7 +694,7 @@ public struct SmallListEnumerator<T, TStack> : IEnumerator<T>, IEnumerator
         {
             _current = index < _list.Stack.Capacity
                 ? _list.Stack.GetSurePresentRef(index)
-                : _list.Rest[index - _list.Stack.Capacity];
+                : _list.Rest.GetSurePresentRef(index - _list.Stack.Capacity);
             return true;
         }
         return false;
@@ -826,7 +826,6 @@ public struct SingleBackingArray<T> : IGrowingArray<T>
     }
 }
 
-// todo: @perf do we actually need the power of 2 size? For example, it is not used for the SmallMap meta/hashes anyway because it is slow
 /// <summary>A growing array that grows by appending a new segment doubling the total capacity.
 /// Existing segments are never resized/copied, so item references stay valid (stable).
 /// Random access is still O(1) via power-of-two segment sizes.
@@ -940,6 +939,178 @@ public struct GrrPowerOf2<T, TSegmentsStack> : IGrowingArray<T>, IEnumerable<T>
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 }
 
+/// <summary>A growing array that grows by appending a new segment doubling the total capacity.
+/// Note that the overall capacity is not power-of-two aligned!
+/// Existing segments are never resized/copied, so item references stay valid (stable).
+/// Random access is O(1): index biased by F gives the segment via one leading-zero count and the offset by clearing the top bit.
+/// Segment sizes starting from first segment F: 0:F, 1:2F, 2:4F, 3:8F, ... so total capacity is F * (2^SegmentCount - 1).
+/// </summary>
+public struct Grr<T> : IGrowingArray<T>, IEnumerable<T>
+{
+    public const int MinCapacityAndFirstSegmentSize = 16;
+    const int InitialSegmentCount = 4;
+
+    internal int _allSegmentsCap;
+    /// <summary>Cached first segment length (power of two). Avoids recomputing 1 &lt;&lt; bitIndex on the hot path.</summary>
+    internal int _firstSegmentCap;
+    /// <summary>The leading zero count of the first segment capacity; the segment index is this minus the leading zero count of the biased index.</summary>
+    internal byte _firstSegmentCapLeadingZeros;
+
+    /// <summary>Flat directory of segments, indexed by the segment index without a bounds or stack-vs-heap check.
+    /// Only the references are copied when the directory grows, the segments themselves stay put.</summary>
+    internal T[][] _segments;
+    internal int _segmentCount;
+
+    /// <summary>The number of segments.</summary>
+    public int SegmentCount => _segmentCount;
+
+    /// <inheritdoc/>
+    public int Capacity => _allSegmentsCap;
+
+    /// <summary>Creates the first segment with capacity rounded up to the next power-of-two (min 16).
+    /// Safe to call again to re-initialize (discards previous segments).</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Init(uint capacity)
+    {
+        var firstSegmentCap = capacity <= MinCapacityAndFirstSegmentSize
+            ? MinCapacityAndFirstSegmentSize
+            : (uint)BitOps.NextPowerOfTwo(capacity);
+        InitDoNotCheckCapacity(firstSegmentCap);
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void InitDoNotCheckCapacity(uint firstSegmentCapPowerOfTwo)
+    {
+        _allSegmentsCap = (int)firstSegmentCapPowerOfTwo; // default is 16 == 0x0...010000
+        _firstSegmentCap = (int)firstSegmentCapPowerOfTwo;
+        _firstSegmentCapLeadingZeros = (byte)BitOps.LeadingZeroCount(firstSegmentCapPowerOfTwo); // 27 for capacityPowerOfTwo == 16
+
+        // Fresh realloc so re-Init works
+        _segments = new T[InitialSegmentCount][];
+        _segments[0] = new T[firstSegmentCapPowerOfTwo];
+        _segmentCount = 1;
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void DoubleCapacity()
+    {
+        Debug.Assert(_segmentCount != 0,
+            $"Segments should be initialized before doubling the capacity but found {_segmentCount} segments");
+        Debug.Assert(_allSegmentsCap != 0, "Capacity should be non-zero before doubling");
+        var segments = _segments;
+        if (_segmentCount == segments.Length)
+            Array.Resize(ref segments, segments.Length << 1);
+        _segments = segments;
+
+        // Segment S has size F << S, so the new segment size is F << Count and the total becomes F * (2^(Count+1) - 1)
+        var newSegmentCapacity = _firstSegmentCap << _segmentCount;
+        segments[_segmentCount++] = new T[newSegmentCapacity];
+        _allSegmentsCap += newSegmentCapacity;
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void GrowCapacity(uint capacity)
+    {
+        if (_allSegmentsCap == 0)
+        {
+            Init(capacity);
+            return;
+        }
+        while ((uint)_allSegmentsCap < capacity)
+            DoubleCapacity();
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index)
+    {
+        Debug.Assert(_allSegmentsCap != 0, "Grr should be initialized before accessing items");
+        Debug.Assert(index >= 0 && index < _allSegmentsCap,
+            $"Index {index} should be in the range of 0 to capacity:{_allSegmentsCap}");
+
+        // Biased index: segment S covers biased values [F << S, F << (S + 1)), so no special case for the first segment.
+        // Example: F = 16, index = 17 -> biased 33 (LeadingZeroCount 26), 27 - 26 == segment 1, inside == 33 ^ 32 == 1
+        var biased = (uint)index + (uint)_firstSegmentCap;
+        var segmentIndex = _firstSegmentCapLeadingZeros - BitOps.LeadingZeroCount(biased);
+
+        Debug.Assert(segmentIndex >= 0 && segmentIndex < _segmentCount,
+            $"segmentIndex {segmentIndex} out of range for index:{index}, segmentCount:{_segmentCount}");
+
+        // Clearing the top bit of the biased index (== F << S) leaves the offset inside the segment
+        var insideIndex = (int)(biased ^ ((uint)_firstSegmentCap << segmentIndex));
+#if SUPPORTS_UNSAFE
+        // No bounds checks: directory slot, then the item inside the segment, both by raw offset
+        ref var segment = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_segments), segmentIndex);
+        return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(segment), insideIndex);
+#else
+        return ref _segments[segmentIndex][insideIndex];
+#endif
+    }
+
+    /// <summary>Returns an enumerator over all allocated slots (Capacity items, not a separate Count).</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public GrrEnumerator<T> GetEnumerator() => new GrrEnumerator<T>(_segments, _segmentCount);
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+/// <summary>Enumerator over <see cref="Grr{T}"/> segments (full segment arrays, including unused capacity tails).</summary>
+public struct GrrEnumerator<T> : IEnumerator<T>, IEnumerator
+{
+    private readonly T[][] _segments;
+    private readonly int _segmentCount;
+    private T[] _currentSegment;
+    private int _segmentIndex;
+    private int _insideIndex;
+
+    internal GrrEnumerator(T[][] segments, int segmentCount)
+    {
+        _segments = segments;
+        _segmentCount = segmentCount;
+        _segmentIndex = 0;
+        _insideIndex = -1;
+        _currentSegment = segmentCount == 0 ? null : segments[0];
+    }
+
+    /// <inheritdoc />
+    public T Current => _currentSegment[_insideIndex];
+    object IEnumerator.Current => Current;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public bool MoveNext()
+    {
+        if (_currentSegment == null)
+            return false;
+
+        if (++_insideIndex >= _currentSegment.Length)
+        {
+            if (++_segmentIndex >= _segmentCount)
+            {
+                _currentSegment = null;
+                return false;
+            }
+            _currentSegment = _segments[_segmentIndex];
+            _insideIndex = 0;
+        }
+        return true;
+    }
+
+    /// <inheritdoc />
+    public void Reset()
+    {
+        _segmentIndex = 0;
+        _insideIndex = -1;
+        _currentSegment = _segmentCount == 0 ? null : _segments[0];
+    }
+
+    /// <inheritdoc />
+    public void Dispose() { }
+}
 
 /// <summary>Enumerator over Grr segment slots (full segment arrays, including unused capacity tails).</summary>
 public struct GrrPowerOf2Enumerator<T, TStack> : IEnumerator<T>, IEnumerator

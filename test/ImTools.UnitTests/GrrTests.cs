@@ -13,11 +13,28 @@ namespace ImTools.Experiments.UnitTests;
 [TestFixture]
 public class GrrTests
 {
-    private static GrrPowerOf2<int, Stack8<int[]>> NewGrr(uint capacity = 0)
+    private static GrrPowerOf2<int, FastExpressionCompiler.ImTools.Stack8<int[]>> NewGrr(uint capacity = 0)
     {
-        var g = default(GrrPowerOf2<int, Stack8<int[]>>);
+        var g = default(GrrPowerOf2<int, FastExpressionCompiler.ImTools.Stack8<int[]>>);
         g.Init(capacity);
         return g;
+    }
+
+    [Test]
+    public void Grr_biased_index_maps_every_slot_to_a_unique_place()
+    {
+        var g = default(Grr<int>);
+        g.Init(16);
+        for (var s = 0; s < 4; s++)
+            g.DoubleCapacity();
+
+        Assert.AreEqual(5, g.SegmentCount);
+        Assert.AreEqual(16 * 31, g.Capacity);
+
+        for (var i = 0; i < g.Capacity; i++)
+            g.GetSurePresentRef(i) = i + 1;
+        for (var i = 0; i < g.Capacity; i++)
+            Assert.AreEqual(i + 1, g.GetSurePresentRef(i));
     }
 
     [Test]
@@ -145,7 +162,7 @@ public class GrrTests
 [TestFixture]
 public class SmallGrrTests
 {
-    private static SmallGrrPowerOf2<int, Stack8<int>, Stack8<int[]>> New() => default;
+    private static SmallGrrPowerOf2<int, FastExpressionCompiler.ImTools.Stack8<int>, FastExpressionCompiler.ImTools.Stack8<int[]>> New() => default;
 
     [Test]
     public void Add_stays_on_stack_until_capacity()
@@ -207,7 +224,7 @@ public class SmallGrrTests
     public void Random_access_matches_SmallList_for_heap_heavy_counts()
     {
         var grr = New();
-        var list = default(SmallList<int, Stack8<int>>);
+        var list = default(FastExpressionCompiler.ImTools.SmallList<int, FastExpressionCompiler.ImTools.Stack8<int>>);
 
         const int n = 1024;
         for (var i = 0; i < n; i++)

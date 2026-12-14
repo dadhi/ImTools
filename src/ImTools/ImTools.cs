@@ -24,27 +24,41 @@ THE SOFTWARE.
 */
 
 // ReSharper disable once InconsistentNaming
+#nullable disable
 
-namespace ImTools;
+#if NET8_0_OR_GREATER
+#define SUPPORTS_UNSAFE
+#define SUPPORTS_CREATE_SPAN
+#endif
 
+namespace ImTools
+{
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Text;
 using System.Threading;
-using System.Diagnostics;
 using System.Runtime.CompilerServices; // For [MethodImpl(AggressiveInlining)]
+using System.Runtime.InteropServices;
 
 #if NET7_0_OR_GREATER
 using System.Numerics;
-using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 #endif
 
-// using static SmallMap;
+#region Core
 
-#nullable disable
+/// <summary>General purpose Match operator.</summary>
+public delegate bool MatchOp<S, T, R>(ref S state, ref T it, out R result);
+
+/// <summary>General purpose Is operator.</summary>
+public delegate bool IsOp<S, T>(ref S state, ref T it);
+
+/// <summary>General purpose Map operator.</summary>
+public delegate R MapOp<S, T, R>(ref S state, ref T it);
 
 /// <summary>Helpers for functional composition</summary>
 public static class Fun
@@ -205,6 +219,25 @@ public static class St
         st.a = a; st.b = b;
         return st;
     }
+}
+
+/// <summary>Pair of mutable values on stack, designed to pass A and B together by ref.</summary>
+public struct StVal<A, B>
+{
+    /// <summary>A</summary>
+    public A a;
+    /// <summary>B</summary>
+    public B b;
+    /// <summary>Constructs a mutable pair of values.</summary>
+    public StVal(A a, B b) { this.a = a; this.b = b; }
+}
+
+/// <summary>Utility methods for <see cref="StVal{A,B}"/>.</summary>
+public static class StVal
+{
+    /// <summary>Creates a mutable pair of values.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static StVal<A, B> Of<A, B>(A a, B b) => new StVal<A, B>(a, b);
 }
 
 /// <summary>Methods to work with immutable arrays and some sugar.</summary>
@@ -415,6 +448,17 @@ public static class ArrayTools
         return -1;
     }
 
+    /// <summary>The same as `IndexOf` but searching for the item using <typeparamref name="TEq"/>.</summary>
+    public static int IndexOf<T, TEq>(this T[] source, T reference, TEq eq)
+        where TEq : struct, IEq<T>
+    {
+        if (source != null && source.Length != 0)
+            for (var i = 0; i < source.Length; ++i)
+                if (eq.Equals(source[i], reference))
+                    return i;
+        return -1;
+    }
+
     /// <summary>The same as `IndexOf` but searching for the item by reference</summary>
     public static int IndexOfReference<T>(this T[] source, T reference) where T : class
     {
@@ -425,14 +469,11 @@ public static class ArrayTools
         return -1;
     }
 
-    /// <summary>Produces new array without item at specified <paramref name="index"/>. 
-    /// Will return <paramref name="source"/> array if index is out of bounds, or source is null/empty.</summary>
-    public static T[] RemoveAt<T>(this T[] source, int index)
+    /// <summary>Produces new array without item at specified <paramref name="index"/> (assumes valid index).</summary>
+    public static T[] RemoveAtSurePresent<T>(this T[] source, int index)
     {
-        if (source == null || source.Length == 0 || index < 0 || index >= source.Length)
-            return source;
         if (index == 0 && source.Length == 1)
-            return new T[0];
+            return Empty<T>();
         var result = new T[source.Length - 1];
         if (index != 0)
             Array.Copy(source, 0, result, 0, index);
@@ -440,6 +481,12 @@ public static class ArrayTools
             Array.Copy(source, index + 1, result, index, result.Length - index);
         return result;
     }
+
+    /// <summary>Produces new array without item at specified <paramref name="index"/>. 
+    /// Will return <paramref name="source"/> array if index is out of bounds, or source is null/empty.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static T[] RemoveAt<T>(this T[] source, int index) =>
+        source == null || source.Length == 0 || index < 0 || index >= source.Length ? source : RemoveAtSurePresent(source, index);
 
     /// <summary>Looks for item in array using equality comparison, and returns new array with found item remove, or original array if not item found.</summary>
     public static T[] Remove<T>(this T[] source, T value) =>
@@ -474,6 +521,102 @@ public static class ArrayTools
     /// <summary>Returns first item matching the <paramref name="predicate"/>, or default item value.</summary>
     public static T FindFirst<T>(this IEnumerable<T> source, Func<T, bool> predicate) =>
         source is T[] sourceArr ? sourceArr.FindFirst(predicate) : source.FirstOrDefault(predicate);
+
+    /// <summary>Returns first item matching <paramref name="condition"/> with <paramref name="state"/> without closure allocation.</summary>
+    public static T FirstOrDefault<S, T>(this IEnumerable<T> source, S state, Func<S, T, bool> condition)
+    {
+        var e = source.GetEnumerator();
+        while (e.MoveNext())
+        {
+            var current = e.Current;
+            if (condition(state, current))
+                return current;
+        }
+        return default;
+    }
+
+    /// <summary>Returns first item matching <paramref name="predicate"/> with <paramref name="state"/>, or default.</summary>
+    public static T FindFirst<T, S>(this IEnumerable<T> source, S state, Func<S, T, bool> predicate) =>
+        source is T[] sourceArr ? sourceArr.FindFirst(state, predicate) : source.FirstOrDefault(state, predicate);
+
+    /// <summary>Returns last item matching <paramref name="predicate"/>, or default.</summary>
+    public static T FindLast<T>(this T[] source, Func<T, bool> predicate)
+    {
+        if (source != null)
+            for (var i = source.Length - 1; i >= 0; --i)
+            {
+                var item = source[i];
+                if (predicate(item))
+                    return item;
+            }
+        return default;
+    }
+
+    /// <summary>Returns last item matching <paramref name="predicate"/> with <paramref name="state"/>, or default.</summary>
+    public static T FindLast<T, S>(this T[] source, S state, Func<S, T, bool> predicate)
+    {
+        if (source != null)
+            for (var i = source.Length - 1; i >= 0; --i)
+            {
+                var item = source[i];
+                if (predicate(state, item))
+                    return item;
+            }
+        return default;
+    }
+
+    /// <summary>Returns the single element if <paramref name="source"/> has exactly one item, otherwise default.</summary>
+    public static T FindSingle<T>(this IEnumerable<T> source) => SingleOrDefaultIfMany(source);
+
+    /// <summary>Returns the single item matching <paramref name="condition"/>, or default if zero or more than one match.</summary>
+    public static T FindFirstSingle<T>(this T[] source, out int nextFoundIndex, Func<T, bool> condition)
+    {
+        nextFoundIndex = -1;
+        if (source == null)
+            return default;
+        T found = default;
+        var isAlreadyFound = false;
+        for (var i = 0; i < source.Length; ++i)
+        {
+            var item = source[i];
+            if (condition(item))
+            {
+                if (isAlreadyFound)
+                {
+                    nextFoundIndex = i;
+                    return default;
+                }
+                found = item;
+                isAlreadyFound = true;
+            }
+        }
+        return found;
+    }
+
+    /// <summary>Returns the single item matching <paramref name="condition"/> with <paramref name="state"/>, or default if zero or more than one match.</summary>
+    public static T FindFirstSingle<T, S>(this T[] source, out int nextFoundIndex, S state, Func<S, T, bool> condition)
+    {
+        nextFoundIndex = -1;
+        if (source == null)
+            return default;
+        T found = default;
+        var isAlreadyFound = false;
+        for (var i = 0; i < source.Length; ++i)
+        {
+            var item = source[i];
+            if (condition(state, item))
+            {
+                if (isAlreadyFound)
+                {
+                    nextFoundIndex = i;
+                    return default;
+                }
+                found = item;
+                isAlreadyFound = true;
+            }
+        }
+        return found;
+    }
 
     /// <summary>Returns element if collection consist on single element, otherwise returns default value.
     /// It does not throw for collection with many elements</summary>
@@ -1042,6 +1185,127 @@ public static class ArrayTools
                 yield return map(s, current);
         }
     }
+
+    /// <summary>Copies a slice of <paramref name="source"/> into a new array.</summary>
+    public static T[] Copy<T>(this T[] source, int sourcePos, int count)
+    {
+        var results = new T[count];
+        if (count == 1)
+            results[0] = source[sourcePos];
+        else
+            Array.Copy(source, sourcePos, results, 0, count);
+        return results;
+    }
+
+    private static R[] Copy<S, T, R>(this T[] source, ref S state, int sourcePos, int count, MapOp<S, T, R> map)
+    {
+        var results = new R[count];
+        if (count == 1)
+            results[0] = map(ref state, ref source[sourcePos]);
+        else
+            for (int i = 0, j = sourcePos; i < count; ++i, ++j)
+                results[i] = map(ref state, ref source[j]);
+        return results;
+    }
+
+    private static R[] AppendTo<S, T, R>(this T[] source, ref S state, R[] results, int sourcePos, int count, MapOp<S, T, R> map)
+    {
+        var oldResultsCount = results.Length;
+        Array.Resize(ref results, oldResultsCount + count);
+        if (count == 1)
+            results[oldResultsCount] = map(ref state, ref source[sourcePos]);
+        else
+            for (int i = oldResultsCount, j = sourcePos; i < results.Length; ++i, ++j)
+                results[i] = map(ref state, ref source[j]);
+        return results;
+    }
+
+    /// <summary>Appends a slice from <paramref name="source"/> to <paramref name="results"/>.</summary>
+    public static T[] AppendTo<T>(this T[] source, T[] results, int sourcePos, int count)
+    {
+        var oldResultsCount = results.Length;
+        Array.Resize(ref results, oldResultsCount + count);
+        if (count == 1)
+            results[oldResultsCount] = source[sourcePos];
+        else
+            Array.Copy(source, sourcePos, results, oldResultsCount, count);
+        return results;
+    }
+
+    /// <summary>Filters and maps <paramref name="source"/> using ref state to avoid closure allocations.</summary>
+    public static R[] Match<S, T, R>(this T[] source, ref S state, IsOp<S, T> condition, MapOp<S, T, R> map)
+    {
+        if (source == null)
+            return null;
+        if (source.Length == 0)
+            return Empty<R>();
+        if (source.Length == 1)
+        {
+            var item = source[0];
+            return condition(ref state, ref item) ? new[] { map(ref state, ref item) } : Empty<R>();
+        }
+        if (source.Length == 2)
+        {
+            var c0 = condition(ref state, ref source[0]);
+            var c1 = condition(ref state, ref source[1]);
+            return c0 & c1 ? new[] { map(ref state, ref source[0]), map(ref state, ref source[1]) }
+                : c0 ? new[] { map(ref state, ref source[0]) }
+                : c1 ? new[] { map(ref state, ref source[1]) }
+                : Empty<R>();
+        }
+        var matchStart = 0;
+        R[] matches = null;
+        var matchFound = false;
+        var i = 0;
+        for (; i < source.Length; ++i)
+            if (!(matchFound = condition(ref state, ref source[i])))
+            {
+                if (i != 0 && i > matchStart)
+                    matches = matches == null
+                        ? source.Copy(ref state, matchStart, i - matchStart, map)
+                        : source.AppendTo(ref state, matches, matchStart, i - matchStart, map);
+                matchStart = i + 1;
+            }
+        if (matchFound && matchStart != 0)
+            return matches == null
+                ? source.Copy(ref state, matchStart, i - matchStart, map)
+                : source.AppendTo(ref state, matches, matchStart, i - matchStart, map);
+        return matches ?? (matchStart == 0 ? source.Copy(ref state, 0, source.Length, map) : Empty<R>());
+    }
+
+    /// <summary>Maps all items of <paramref name="source"/> using ref state to avoid closure allocations.</summary>
+    public static R[] Map<T, S, R>(this T[] source, ref S state, MapOp<S, T, R> map)
+    {
+        if (source == null)
+            return null;
+        var sourceCount = source.Length;
+        if (sourceCount == 0)
+            return Empty<R>();
+        if (sourceCount == 1)
+            return new[] { map(ref state, ref source[0]) };
+        if (sourceCount == 2)
+            return new[] { map(ref state, ref source[0]), map(ref state, ref source[1]) };
+        var results = new R[sourceCount];
+        for (var i = 0; i < source.Length; i++)
+            results[i] = map(ref state, ref source[i]);
+        return results;
+    }
+
+    /// <summary>Filters and maps <paramref name="source"/> with two state values to avoid closure allocations.</summary>
+    public static IEnumerable<R> Match<A, B, T, R>(this IEnumerable<T> source, A a, B b, Func<A, B, T, bool> condition, Func<A, B, T, R> map) =>
+        source is T[] arr ? arr.Match(a, b, condition, map) : source == null ? null : WhereSelect(source, a, b, condition, map);
+
+    /// <summary>Calls combined Where and Select on the Enumerator avoiding closures over A and B.</summary>
+    public static IEnumerable<R> WhereSelect<A, B, T, R>(this IEnumerable<T> source, A a, B b, Func<A, B, T, bool> condition, Func<A, B, T, R> map)
+    {
+        var e = source.GetEnumerator();
+        while (e.MoveNext())
+        {
+            var current = e.Current;
+            if (condition(a, b, current))
+                yield return map(a, b, current);
+        }
+    }
 }
 
 /// <summary>Wrapper that provides optimistic-concurrency Swap operation implemented using <see cref="Ref.Swap{T}"/>.</summary>
@@ -1234,6 +1498,55 @@ public static class Ref
         }
     }
 
+    /// <summary>Get the interrupted result.</summary>
+    public delegate R GetInterrupted<T, A, R>(T oldValue, T newValue, A a, R result);
+
+    /// <summary>If interrupted by <paramref name="getInterrupted"/>, avoids the swap and returns the interrupted result; otherwise swaps and returns <paramref name="result"/>.</summary>
+    public static R Swap<T, A, R>(ref T value, A a, R result,
+        Func<T, A, R, T> update, GetInterrupted<T, A, R> getInterrupted)
+        where T : class
+        where R : class
+    {
+        var spinWait = new SpinWait();
+        var retryCount = 0;
+        while (true)
+        {
+            var oldValue = value;
+            var newValue = update(oldValue, a, result);
+            var existingResult = getInterrupted(oldValue, newValue, a, result);
+            if (existingResult != result)
+                return existingResult;
+            if (Interlocked.CompareExchange(ref value, newValue, oldValue) == oldValue)
+                return result;
+            if (++retryCount > RETRY_COUNT_UNTIL_THROW)
+                ThrowRetryCountExceeded(RETRY_COUNT_UNTIL_THROW);
+            spinWait.SpinOnce();
+        }
+    }
+
+    /// <summary>Delegate for <see cref="Swap{T,A,B}(ref T, ref A, ref B, GetNewValue{T,A,B}, int)"/> passing states by ref.</summary>
+    public delegate T GetNewValue<T, A, B>(T oldValue, ref A a, ref B b);
+
+    /// <summary>Swap with ref state a and b to avoid closure allocations.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static T Swap<T, A, B>(ref T value, ref A a, ref B b, GetNewValue<T, A, B> getNewValue,
+        int retryCountUntilThrow = RETRY_COUNT_UNTIL_THROW)
+        where T : class
+    {
+        var spinWait = new SpinWait();
+        var retryCount = 0;
+        while (true)
+        {
+            var oldValue = value;
+            var newValue = getNewValue(oldValue, ref a, ref b);
+            if (Interlocked.CompareExchange(ref value, newValue, oldValue) == oldValue)
+                return oldValue;
+            if (++retryCount > retryCountUntilThrow)
+                ThrowRetryCountExceeded(retryCountUntilThrow);
+            spinWait.SpinOnce();
+        }
+    }
+
     /// <summary>Swap with the additional state a, b, c required for the delegate.
     /// Helps to avoid closure creation for the delegate</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -1277,6 +1590,10 @@ public static class Ref
     }
 }
 
+#endregion
+
+#region Equality
+
 /// <summary>Printable thing via provided printer </summary>
 public interface IPrintable
 {
@@ -1315,7 +1632,7 @@ public interface IEq<K> : IEqualityComparer<K>
     K GetTombstone();
 }
 
-/// <summary>Default comparer using the `object.GetHashCode` and `object.Equals` overloads</summary>
+/// <summary>Default comparer using <see cref="object.GetHashCode"/> and <see cref="object.Equals(object)"/>, with a zero-boxing reference short-circuit for reference types.</summary>
 public struct DefaultEq<K> : IEq<K>
 {
     /// <inheritdoc />
@@ -1324,19 +1641,133 @@ public struct DefaultEq<K> : IEq<K>
 
     /// <inheritdoc />
     [MethodImpl((MethodImplOptions)256)]
-    public bool Equals(K x, K y) => ReferenceEquals(x, y) || x.Equals(y);
+    public bool Equals(K x, K y) => (!typeof(K).IsValueType && ReferenceEquals(x, y)) || x.Equals(y);
 
     /// <inheritdoc />
     [MethodImpl((MethodImplOptions)256)]
     public int GetHashCode(K key) => key.GetHashCode();
 }
 
+/// <summary>Reference equality comparer usable without a <see langword="class"/> constraint (uses <see cref="object.ReferenceEquals"/> and <c>key.GetHashCode()</c>).</summary>
+public struct ObjectRefEq<K> : IEq<K>
+{
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public K GetTombstone() => default;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public bool Equals(K x, K y) => ReferenceEquals(x, y);
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public int GetHashCode(K key) => key.GetHashCode();
+}
+
+/// <summary>Zero-boxing equality comparer for types implementing <see cref="IEquatable{T}"/>.</summary>
+public struct EquatableEq<K> : IEq<K> where K : IEquatable<K>
+{
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public K GetTombstone() => default;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public bool Equals(K x, K y) => x.Equals(y);
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public int GetHashCode(K key) => key.GetHashCode();
+}
+
+/// <summary>Ordinal <see cref="string"/> equality comparer.</summary>
+public struct StringEq : IEq<string>
+{
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public string GetTombstone() => null;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public bool Equals(string x, string y) => string.Equals(x, y, StringComparison.Ordinal);
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public int GetHashCode(string key) => StringComparer.Ordinal.GetHashCode(key);
+}
+
+/// <summary>Case-insensitive ordinal <see cref="string"/> equality comparer.</summary>
+public struct StringIgnoreCaseEq : IEq<string>
+{
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public string GetTombstone() => null;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public bool Equals(string x, string y) => string.Equals(x, y, StringComparison.OrdinalIgnoreCase);
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public int GetHashCode(string key) => StringComparer.OrdinalIgnoreCase.GetHashCode(key);
+}
+
+/// <summary>Uses the <see cref="uint"/> itself as hash code and <c>==</c> for equality.</summary>
+public struct UIntEq : IEq<uint>
+{
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public uint GetTombstone() => uint.MaxValue;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public bool Equals(uint x, uint y) => x == y;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public int GetHashCode(uint key) => (int)key;
+}
+
+/// <summary>Uses XOR-folded <see cref="long"/> hash code and <c>==</c> for equality.</summary>
+public struct LongEq : IEq<long>
+{
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public long GetTombstone() => long.MinValue;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public bool Equals(long x, long y) => x == y;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public int GetHashCode(long key) => (int)key ^ (int)(key >>> 32);
+}
+
+/// <summary>Zero-allocation struct comparison policy for <see cref="SmallList{T,TStack,TPool}.Sort{TCompare}"/>.</summary>
+public interface ICompare<T>
+{
+    /// <summary>Returns negative if <paramref name="x"/> &lt; <paramref name="y"/>, 0 if equal, positive if greater.</summary>
+    int Compare(in T x, in T y);
+}
+
+/// <summary>Default struct comparer forwarding to <see cref="IComparable{T}.CompareTo"/>.</summary>
+public struct DefaultCompare<T> : ICompare<T> where T : IComparable<T>
+{
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public int Compare(in T x, in T y) => x.CompareTo(y);
+}
+
+/// <summary>Predicate accepting item by <see langword="in"/> and state by <see langword="ref"/> to avoid closure allocations.</summary>
+public delegate bool RefPredicate<T, TState>(in T item, ref TState state);
+
 /// <summary>Uses the integer itself as hash code and `==` for equality</summary>
 public struct IntEq : IEq<int>
 {
     /// <inheritdoc />
     [MethodImpl((MethodImplOptions)256)]
-    public int GetTombstone() => int.MinValue; // todo: @improve separate the tombstone from the hash
+    public int GetTombstone() => int.MinValue;
 
     /// <inheritdoc />
     [MethodImpl((MethodImplOptions)256)]
@@ -1345,6 +1776,48 @@ public struct IntEq : IEq<int>
     /// <inheritdoc />
     [MethodImpl((MethodImplOptions)256)]
     public int GetHashCode(int key) => key;
+}
+
+/// <summary>Uses Fibonacci hashing for `int` keys, distributing sequential or aligned integers evenly across power-of-two buckets.</summary>
+public struct GoldenIntEq : IEq<int>
+{
+    /// <summary>2^32 / phi for Fibonacci hashing.</summary>
+    public const uint GoldenRatio32 = 2654435769u;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public int GetTombstone() => int.MinValue;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public bool Equals(int x, int y) => x == y;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public int GetHashCode(int key) => (int)(((uint)key * GoldenRatio32) >>> SmallMap.ProbeBits);
+}
+
+/// <summary>Uses the ushort itself as hash code and `==` for equality</summary>
+public struct UShortEq : IEq<ushort>
+{
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public ushort GetTombstone() => ushort.MaxValue;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public bool Equals(ushort x, ushort y) => x == y;
+
+    /// <inheritdoc />
+    [MethodImpl((MethodImplOptions)256)]
+    public int GetHashCode(ushort key) => key;
+}
+
+/// <summary>Helpers to create <see cref="RefEq{K}"/> comparers.</summary>
+public static class RefEq
+{
+    /// <summary>Returns a <see cref="RefEq{K}"/> instance.</summary>
+    public static RefEq<K> Of<K>() where K : class => default;
 }
 
 /// <summary>Uses the `object.GetHashCode` and `object.ReferenceEquals`</summary>
@@ -1403,6 +1876,10 @@ public struct RefEq<A, B, C> : IEq<(A, B, C)>
     public int GetHashCode((A, B, C) key) =>
         Hasher.Combine(RuntimeHelpers.GetHashCode(key.Item1), Hasher.Combine(RuntimeHelpers.GetHashCode(key.Item2), RuntimeHelpers.GetHashCode(key.Item3)));
 }
+
+#endregion
+
+#region Pools, KV, Opt
 
 ///<summary>Simple unbounded object pool</summary>
 public sealed class StackPool<T> where T : class
@@ -1543,115 +2020,2179 @@ public struct Opt<T>
     public T OrDefault(T defaultValue = default) => HasValue ? Value : defaultValue;
 }
 
-/// <summary>SmallList module he-he</summary>
-public static class SmallList
+#endregion
+
+#region RefTools, BitOps, Stack, SmallList, Grr
+
+/// <summary>Helpers and polyfills for returning null refs in failed lookups.</summary>
+public static class RefTools<T>
 {
-    /// <summary>Default initial capacity </summary>
-    public const int DefaultInitialCapacity = 2;
-
-    /// Push the new slot and return the ref to it
-    public static ref T PushSlot<T>(ref T[] items, int count)
-    {
-        if (items == null)
-            items = new T[DefaultInitialCapacity];
-        else if (count >= items.Length)
-            Expand(ref items);
-        return ref items[count];
-    }
-
-    /// Adds the new item possibly extending the item collection
-    public static void Push<T>(ref T[] items, int count, T item)
-    {
-        if (items == null)
-            items = new T[DefaultInitialCapacity];
-        else if (count >= items.Length)
-            Expand(ref items);
-        items[count] = item;
-    }
-
-    /// <summary>Expands the items starting with 2</summary>
-    internal static void Expand<T>(ref T[] items)
-    {
-        var count = items.Length;
-        var newItems = new T[count << 1]; // count x 2
-        if (count < 6)
-            for (var i = 0; i < count; ++i)
-                newItems[i] = items[i];
-        else
-            Array.Copy(items, 0, newItems, 0, count);
-    }
-
-    ///<summary>Creates the final array out of the list, so that you cannot use after that!</summary>
-    public static T[] ResizeToArray<T>(T[] items, int count)
-    {
-        if (count < items.Length)
-            Array.Resize(ref items, count);
-        return items;
-    }
-
-    /// <inheritdoc />
-    public static string ToString<T>(T[] items, int count) =>
-        $"Count {count} of {(count == 0 || items == null || items.Length == 0 ? "empty" : "first (" + items[0] + ") and last (" + items[count - 1] + ")")}";
+    /// <summary>Returns a null reference for failed lookup paths; never dereference without checking the found flag.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ref T GetNullRef() =>
+#if SUPPORTS_UNSAFE
+        ref Unsafe.NullRef<T>();
+#else
+        ref _missing;
+    internal static T _missing = default;
+#endif
 }
 
-/// <summary>Wrapper for the array of the specific capacity and a separate count less or equal to this capacity </summary>
-public struct SmallList<T>
+/// <summary>Bit-manipulation helpers with hardware-intrinsic fast paths on .NET 8+.</summary>
+internal static class BitOps
 {
-    /// <summary>Default initial capacity </summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static uint NextPowerOfTwo(uint value)
+    {
+#if NET8_0_OR_GREATER
+        return BitOperations.RoundUpToPowerOf2(value);
+#else
+        --value;
+        value |= value >> 1;
+        value |= value >> 2;
+        value |= value >> 4;
+        value |= value >> 8;
+        value |= value >> 16;
+        return value + 1;
+#endif
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    public static int Log2(uint value)
+    {
+#if NET8_0_OR_GREATER
+        return BitOperations.Log2(value);
+#else
+        var r = 0;
+        if (value >= 0x10000u) { value >>= 16; r += 16; }
+        if (value >= 0x100u) { value >>= 8; r += 8; }
+        if (value >= 0x10u) { value >>= 4; r += 4; }
+        if (value >= 0x4u) { value >>= 2; r += 2; }
+        if (value >= 0x2u) { r += 1; }
+        return r;
+#endif
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    public static int LeadingZeroCount(uint value)
+    {
+#if NET8_0_OR_GREATER
+        return BitOperations.LeadingZeroCount(value);
+#else
+        return value == 0 ? 32 : 31 - Log2(value);
+#endif
+    }
+}
+
+/// <summary>Wrapper for an array of items and a separate used count.</summary>
+public struct SmallList<T> : IIndexed<T>
+{
+    /// <summary>Default initial capacity.</summary>
     public const int DefaultInitialCapacity = 2;
 
-    /// <summary>The items array</summary>
+    /// <summary>Backing array of items.</summary>
     public T[] Items;
 
-    /// <summary>The count</summary>
-    public int Count;
+    /// <summary>Number of used items.</summary>
+    public int Count { get; set; }
 
-    /// <summary>Constructs the thing</summary>
+    /// <summary>Creates a list wrapping an array and count.</summary>
     public SmallList(T[] items, int count)
     {
         Items = items;
         Count = count;
     }
 
-    /// <summary>Push the new slot and return the ref to it</summary>
+    /// <summary>Creates a list wrapping the entire array.</summary>
+    public SmallList(T[] items) : this(items, items.Length) { }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index) => ref Items.GetSurePresentRef(index);
+
+    /// <summary>Alias for <see cref="GetSurePresentRef"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentItemRef(int index) => ref Items.GetSurePresentRef(index);
+
+    /// <summary>Appends a default slot and returns a ref to it (alias for <see cref="PushSlot"/>).</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T Add() => ref PushSlot();
+
+    /// <inheritdoc/>
+    public ref T this[int index]
+    {
+        [MethodImpl((MethodImplOptions)256)]
+        get
+        {
+            if (index >= 0 & index < Count)
+                return ref Items.GetSurePresentRef(index);
+            return ref SmallList.ThrowIndexOutOfBounds<T>(index, Count);
+        }
+    }
+
+    /// <summary>Appends a default slot and returns a ref to it.</summary>
+    [MethodImpl((MethodImplOptions)256)]
     public ref T PushSlot()
     {
-        if (Items == null)
-            Items = new T[DefaultInitialCapacity];
-        else if (Count >= Items.Length)
-            SmallList.Expand(ref Items);
-        return ref Items[Count++];
+        var items = Items;
+        var count = Count;
+        if (items == null)
+            Items = items = new T[SmallList.DefaultInitialCapacity];
+        else if (count >= items.Length)
+        {
+            SmallList.Expand(ref items);
+            Items = items;
+        }
+        Count = count + 1;
+        return ref items.GetSurePresentRef(count);
     }
 
-    /// <summary>Adds the new item possibly extending the item collection</summary>
-    public void Push(T item)
-    {
-        if (Items == null)
-            Items = new T[DefaultInitialCapacity];
-        else if (Count >= Items.Length)
-            SmallList.Expand(ref Items);
-        Items[Count++] = item;
-    }
+    /// <summary>Appends an item, growing the backing array when needed.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Push(T item) => PushSlot() = item;
 
-    /// <summary>Pops the item - just moving the counter back</summary>
+    /// <summary>Pops the last item by decrementing <see cref="Count"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
     public void Pop() => --Count;
 
-    ///<summary>Creates the final array out of the list, so that you cannot use after that!</summary>
+    /// <summary>Pops and returns the last item.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public T PopItem() => Items[--Count];
+
+    /// <summary>Resizes the backing array to exact <see cref="Count"/> and returns it.</summary>
     public T[] ResizeToArray()
     {
         var items = Items;
-        if (Count < items.Length)
+        if (items != null && Count < items.Length)
             Array.Resize(ref items, Count);
         return items;
     }
 
-    /// <summary>Pops the item - just moving the counter back</summary>
-    public T PopItem() => Items[--Count];
-
     /// <inheritdoc />
-    public override string ToString() =>
-        $"Count {Count} of {(Count == 0 || Items == null || Items.Length == 0 ? "empty" : "first (" + Items[0] + ") and last (" + Items[Count - 1] + ")")}";
+    public override string ToString() => SmallList.ToString(Items, Count);
 }
+
+/// <summary>Static helpers and extensions for <see cref="SmallList{T}"/> and <see cref="SmallList{T,TStack,TPool}"/>.</summary>
+public static class SmallList
+{
+    /// <summary>Default initial capacity.</summary>
+    public const int DefaultInitialCapacity = 2;
+
+    /// <summary>Throws an <see cref="IndexOutOfRangeException"/> for out-of-bounds access.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static ref T ThrowIndexOutOfBounds<T>(int index, int count) =>
+        throw new IndexOutOfRangeException($"Index {index} is out of range for SmallList<{typeof(T)}> of count {count}.");
+
+    /// <summary>Pushes a new slot at <paramref name="count"/> and returns a ref to it.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ref T PushSlot<T>(ref T[] items, int count)
+    {
+        if (items == null)
+            items = new T[DefaultInitialCapacity];
+        else if (count >= items.Length)
+            Expand(ref items);
+        return ref items.GetSurePresentRef(count);
+    }
+
+    /// <summary>Pushes <paramref name="item"/> at <paramref name="count"/>, growing the array when needed.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static void Push<T>(ref T[] items, int count, T item) =>
+        PushSlot(ref items, count) = item;
+
+    /// <summary>Doubles the array capacity and copies existing items.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static void Expand<T>(ref T[] items)
+    {
+        var count = items.Length;
+        var newItems = new T[count == 0 ? DefaultInitialCapacity : count << 1];
+        if (count < 6)
+            for (var i = 0; i < count; ++i)
+                newItems[i] = items[i];
+        else
+            Array.Copy(items, 0, newItems, 0, count);
+        items = newItems;
+    }
+
+    /// <summary>Resizes the array to <paramref name="count"/> when smaller than length.</summary>
+    public static T[] ResizeToArray<T>(T[] items, int count)
+    {
+        if (items != null && count < items.Length)
+            Array.Resize(ref items, count);
+        return items;
+    }
+
+    /// <summary>Formats a summary of items and count.</summary>
+    public static string ToString<T>(T[] items, int count) =>
+        $"Count {count} of {(count == 0 || items == null || items.Length == 0 ? "empty" : "first (" + items[0] + ") and last (" + items[count - 1] + ")")}";
+
+    /// <summary>Returns a ref to the array element without bounds check on .NET 8+.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ref T GetSurePresentRef<T>(this T[] items, int index)
+    {
+        Debug.Assert(items != null && (uint)index < (uint)items.Length);
+#if SUPPORTS_UNSAFE
+        return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(items), index);
+#else
+        return ref items[index];
+#endif
+    }
+
+    /// <summary>Returns a ref to element 0 of the array without bounds check on .NET 8+.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ref T GetBaseRef<T>(this T[] items)
+    {
+#if SUPPORTS_UNSAFE
+        return ref MemoryMarshal.GetArrayDataReference(items);
+#else
+        return ref items[0];
+#endif
+    }
+
+    /// <summary>Appends a default item to <paramref name="source"/> and returns a ref to it.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ref T AddDefaultAndGetRef<T>(this ref SmallList<T> source)
+    {
+        var count = source.Count;
+        var items = source.Items;
+        if (items == null)
+            source.Items = items = new T[DefaultInitialCapacity];
+        else if (count >= items.Length)
+        {
+            Expand(ref items);
+            source.Items = items;
+        }
+        source.Count = count + 1;
+        return ref items.GetSurePresentRef(count);
+    }
+
+    /// <summary>Appends a default item to a pooled backing array at <paramref name="index"/> and returns a ref to it.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ref T AddDefaultAndGetRef<T, TPool>(ref T[] items, ref TPool pool, int index, int initialCapacity = DefaultInitialCapacity)
+        where TPool : struct, ISmallArrayPool<T>
+    {
+        if (items == null)
+            items = pool.RentMinOrNew(initialCapacity);
+        else if (index >= items.Length)
+            items = pool.Resize(items, index << 1);
+        return ref items.GetSurePresentRef(index);
+    }
+
+    /// <summary>Appends an item to <paramref name="source"/> and returns its index.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static int Add<T>(this ref SmallList<T> source, in T item)
+    {
+        var index = source.Count;
+        source.AddDefaultAndGetRef() = item;
+        return index;
+    }
+
+    /// <summary>Finds the index of <paramref name="it"/> in <paramref name="items"/> within <c>[startIndex, count)</c>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static int TryGetIndex<T, TEq>(this T[] items, in T it, int startIndex, int count, TEq eq = default, int notFoundResult = -1)
+        where TEq : struct, IEq<T>
+    {
+        for (var i = startIndex; i < count; ++i)
+            if (eq.Equals(it, items.GetSurePresentRef(i)))
+                return i;
+        return notFoundResult;
+    }
+
+    /// <summary>Finds the index of <paramref name="it"/> in <paramref name="source"/> or returns -1.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static int TryGetIndex<T, TEq>(this ref SmallList<T> source, in T it, TEq eq = default)
+        where TEq : struct, IEq<T> =>
+        source.Count != 0 ? source.Items.TryGetIndex(in it, 0, source.Count, eq) : -1;
+
+    /// <summary>Returns the existing index of <paramref name="item"/> or appends it and returns the new index.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static int GetIndexOrAdd<T, TEq>(this ref SmallList<T> source, in T item, TEq eq = default)
+        where TEq : struct, IEq<T>
+    {
+        var count = source.Count;
+        if (count != 0)
+        {
+            var index = TryGetIndex(source.Items, in item, 0, count, eq);
+            if (index != -1)
+                return index;
+        }
+        source.AddDefaultAndGetRef() = item;
+        return count;
+    }
+
+    /// <summary>Ensures the array has capacity at least <paramref name="count"/> and sets <see cref="SmallList{T}.Count"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static void InitCount<T>(this ref SmallList<T> source, int count)
+    {
+        Debug.Assert(count >= 0);
+        if (count > 0 && (source.Items == null || source.Items.Length < count))
+            source.Items = new T[count];
+        source.Count = count;
+    }
+
+    /// <summary>Returns the ref to the last present item.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ref T GetLastSurePresentItem<T>(this ref SmallList<T> source)
+    {
+        Debug.Assert(source.Count != 0);
+        return ref source.Items.GetSurePresentRef(source.Count - 1);
+    }
+
+    /// <summary>Removes the last item, clearing its slot.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static void RemoveLastSurePresent<T>(this ref SmallList<T> source)
+    {
+        Debug.Assert(source.Count != 0);
+        var last = source.Count - 1;
+        source.Items.GetSurePresentRef(last) = default;
+        source.Count = last;
+    }
+
+    /// <summary>Clears used items while keeping the backing array for reuse.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static void Clear<T>(this ref SmallList<T> source)
+    {
+        if (source.Count != 0)
+        {
+            Array.Clear(source.Items, 0, source.Count);
+            source.Count = 0;
+        }
+    }
+
+    /// <summary>Copies items into a new array of exact length.</summary>
+    public static T[] CopyToNewArray<T>(this ref SmallList<T> source, int copyToIndex = 0, int copyCount = -1)
+    {
+        var count = copyCount == -1 ? source.Count : copyCount;
+        if (count == 0)
+            return Array.Empty<T>();
+        var arr = new T[copyToIndex + count];
+        Array.Copy(source.Items, 0, arr, copyToIndex, count);
+        return arr;
+    }
+}
+
+#pragma warning disable CS9101 // UnscopedRef false-positive on older SDKs
+
+/// <summary>Utilities for fixed inline stack buffers (<see cref="Stack4{T}"/>, <see cref="Stack8{T}"/>, etc.).</summary>
+public static class Stack
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static ref T ThrowIndexOutOfBounds<T>(int index, int capacity) =>
+        throw new IndexOutOfRangeException($"Index {index} is out of range for Stack{capacity}<{typeof(T)}>.");
+}
+
+/// <summary>Indexed collection returning elements by ref.</summary>
+public interface IIndexed<T>
+{
+    /// <summary>Count of items.</summary>
+    int Count { get; }
+
+    /// <summary>Returns a ref to a guaranteed-present item without bounds check.</summary>
+    [UnscopedRef]
+    ref T GetSurePresentRef(int index);
+
+    /// <summary>Bounds-checked indexer returning a ref to the item.</summary>
+    [UnscopedRef]
+    ref T this[int index] { get; }
+}
+
+/// <summary>Capacity-bounded storage returning elements by ref.</summary>
+public interface ICapIndex<T>
+{
+    /// <summary>Allocated slot capacity.</summary>
+    int Capacity { get; }
+
+    /// <summary>Returns a ref to a guaranteed-present slot without bounds check.</summary>
+    [UnscopedRef]
+    ref T GetSurePresentRef(int index);
+}
+
+/// <summary>Fixed-capacity inline stack storage.</summary>
+public interface IStack<T, TStack> : IIndexed<T>
+    where TStack : struct, IStack<T, TStack>
+{
+    /// <summary>Fixed capacity of the inline buffer.</summary>
+    int Capacity { get; }
+
+#if SUPPORTS_CREATE_SPAN
+    /// <summary>Creates a span over the inline buffer.</summary>
+    Span<T> AsSpan();
+#endif
+}
+
+/// <summary>Fixed-capacity inline stack storage with compile-time size marker.</summary>
+public interface IStack<T, TSize, TStack> : IStack<T, TStack>
+    where TSize : struct, ISize
+    where TStack : struct, IStack<T, TSize, TStack>
+{ }
+
+/// <summary>Compile-time size marker.</summary>
+public interface ISize
+{
+    /// <summary>Constant size value.</summary>
+    int Size { get; }
+}
+
+/// <summary>Size marker >= 1.</summary>
+public interface ISize1Plus : ISize { }
+/// <summary>Size marker >= 2.</summary>
+public interface ISize2Plus : ISize1Plus { }
+/// <summary>Size marker >= 4.</summary>
+public interface ISize4Plus : ISize2Plus { }
+/// <summary>Size marker >= 8.</summary>
+public interface ISize8Plus : ISize4Plus { }
+/// <summary>Size marker >= 16.</summary>
+public interface ISize16Plus : ISize8Plus { }
+/// <summary>Size marker >= 32.</summary>
+public interface ISize32Plus : ISize16Plus { }
+/// <summary>Size marker >= 64.</summary>
+public interface ISize64Plus : ISize32Plus { }
+
+/// <summary>Zero-size marker (heap-only containers).</summary>
+public struct Size0 : ISize
+{
+    /// <inheritdoc/>
+    public int Size => 0;
+}
+/// <summary>Size 1 marker.</summary>
+public struct Size1 : ISize1Plus
+{
+    /// <inheritdoc/>
+    public int Size => 1;
+}
+/// <summary>Size 2 marker.</summary>
+public struct Size2 : ISize2Plus
+{
+    /// <inheritdoc/>
+    public int Size => 2;
+}
+/// <summary>Size 4 marker.</summary>
+public struct Size4 : ISize4Plus
+{
+    /// <inheritdoc/>
+    public int Size => 4;
+}
+/// <summary>Size 8 marker.</summary>
+public struct Size8 : ISize8Plus
+{
+    /// <inheritdoc/>
+    public int Size => 8;
+}
+/// <summary>Size 16 marker.</summary>
+public struct Size16 : ISize16Plus
+{
+    /// <inheritdoc/>
+    public int Size => 16;
+}
+/// <summary>Size 32 marker.</summary>
+public struct Size32 : ISize32Plus
+{
+    /// <inheritdoc/>
+    public int Size => 32;
+}
+/// <summary>Size 64 marker.</summary>
+public struct Size64 : ISize64Plus
+{
+    /// <inheritdoc/>
+    public int Size => 64;
+}
+
+/// <summary>Empty zero-item inline stack (enables heap-only SmallMap with zero dead code via JIT constant folding).</summary>
+public struct Stack0<T> : IStack<T, Size0, Stack0<T>>
+{
+    /// <inheritdoc/>
+    public int Capacity => 0;
+    /// <inheritdoc/>
+    public int Count => 0;
+    /// <inheritdoc/>
+    [UnscopedRef]
+    public ref T GetSurePresentRef(int index) => ref Stack.ThrowIndexOutOfBounds<T>(index, 0);
+    /// <inheritdoc/>
+    [UnscopedRef]
+    public ref T this[int index] => ref Stack.ThrowIndexOutOfBounds<T>(index, 0);
+#if SUPPORTS_CREATE_SPAN
+    /// <inheritdoc/>
+    public Span<T> AsSpan() => Span<T>.Empty;
+#endif
+}
+
+/// <summary>Inline stack buffer for 2 items.</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public struct Stack2<T> : IStack<T, Size2, Stack2<T>>
+{
+    /// <inheritdoc/>
+    public int Capacity => 2;
+    /// <inheritdoc/>
+    public int Count => 2;
+
+    internal T _it0, _it1;
+
+    /// <summary>Initializes the 2-item inline stack buffer.</summary>
+    public Stack2(T it0, T it1) { _it0 = it0; _it1 = it1; }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index)
+    {
+#if SUPPORTS_UNSAFE
+        return ref Unsafe.Add(ref _it0, index);
+#else
+        return ref index == 0 ? ref _it0 : ref _it1;
+#endif
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    public ref T this[int index]
+    {
+        [MethodImpl((MethodImplOptions)256)]
+        get => ref (uint)index < 2u ? ref GetSurePresentRef(index) : ref Stack.ThrowIndexOutOfBounds<T>(index, 2);
+    }
+
+#if SUPPORTS_CREATE_SPAN
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public Span<T> AsSpan() => MemoryMarshal.CreateSpan(ref _it0, 2);
+#endif
+}
+
+/// <summary>Inline stack buffer for 4 items.</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public struct Stack4<T> : IStack<T, Size4, Stack4<T>>
+{
+    /// <inheritdoc/>
+    public int Capacity => 4;
+    /// <inheritdoc/>
+    public int Count => 4;
+
+    internal T _it0, _it1, _it2, _it3;
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index)
+    {
+#if SUPPORTS_UNSAFE
+        return ref Unsafe.Add(ref _it0, index);
+#else
+        switch (index)
+        {
+            case 0: return ref _it0;
+            case 1: return ref _it1;
+            case 2: return ref _it2;
+            default: return ref _it3;
+        }
+#endif
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    public ref T this[int index]
+    {
+        [MethodImpl((MethodImplOptions)256)]
+        get => ref (uint)index < 4u ? ref GetSurePresentRef(index) : ref Stack.ThrowIndexOutOfBounds<T>(index, 4);
+    }
+
+#if SUPPORTS_CREATE_SPAN
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public Span<T> AsSpan() => MemoryMarshal.CreateSpan(ref _it0, 4);
+#endif
+}
+
+/// <summary>Inline stack buffer for 8 items.</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public struct Stack8<T> : IStack<T, Size8, Stack8<T>>
+{
+    /// <inheritdoc/>
+    public int Capacity => 8;
+    /// <inheritdoc/>
+    public int Count => 8;
+
+    internal T _it0, _it1, _it2, _it3, _it4, _it5, _it6, _it7;
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index)
+    {
+#if SUPPORTS_UNSAFE
+        return ref Unsafe.Add(ref _it0, index);
+#else
+        switch (index)
+        {
+            case 0: return ref _it0;
+            case 1: return ref _it1;
+            case 2: return ref _it2;
+            case 3: return ref _it3;
+            case 4: return ref _it4;
+            case 5: return ref _it5;
+            case 6: return ref _it6;
+            default: return ref _it7;
+        }
+#endif
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    public ref T this[int index]
+    {
+        [MethodImpl((MethodImplOptions)256)]
+        get => ref (uint)index < 8u ? ref GetSurePresentRef(index) : ref Stack.ThrowIndexOutOfBounds<T>(index, 8);
+    }
+
+#if SUPPORTS_CREATE_SPAN
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public Span<T> AsSpan() => MemoryMarshal.CreateSpan(ref _it0, 8);
+#endif
+}
+
+/// <summary>Inline stack buffer for 16 items.</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public struct Stack16<T> : IStack<T, Size16, Stack16<T>>
+{
+    /// <inheritdoc/>
+    public int Capacity => 16;
+    /// <inheritdoc/>
+    public int Count => 16;
+
+    internal T _it0, _it1, _it2, _it3, _it4, _it5, _it6, _it7;
+    internal T _it8, _it9, _it10, _it11, _it12, _it13, _it14, _it15;
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index)
+    {
+#if SUPPORTS_UNSAFE
+        return ref Unsafe.Add(ref _it0, index);
+#else
+        switch (index)
+        {
+            case 0: return ref _it0;
+            case 1: return ref _it1;
+            case 2: return ref _it2;
+            case 3: return ref _it3;
+            case 4: return ref _it4;
+            case 5: return ref _it5;
+            case 6: return ref _it6;
+            case 7: return ref _it7;
+            case 8: return ref _it8;
+            case 9: return ref _it9;
+            case 10: return ref _it10;
+            case 11: return ref _it11;
+            case 12: return ref _it12;
+            case 13: return ref _it13;
+            case 14: return ref _it14;
+            default: return ref _it15;
+        }
+#endif
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    public ref T this[int index]
+    {
+        [MethodImpl((MethodImplOptions)256)]
+        get => ref (uint)index < 16u ? ref GetSurePresentRef(index) : ref Stack.ThrowIndexOutOfBounds<T>(index, 16);
+    }
+
+#if SUPPORTS_CREATE_SPAN
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public Span<T> AsSpan() => MemoryMarshal.CreateSpan(ref _it0, 16);
+#endif
+}
+
+/// <summary>Inline stack buffer for 32 items.</summary>
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public struct Stack32<T> : IStack<T, Size32, Stack32<T>>
+{
+    /// <inheritdoc/>
+    public int Capacity => 32;
+    /// <inheritdoc/>
+    public int Count => 32;
+
+    internal T _it0, _it1, _it2, _it3, _it4, _it5, _it6, _it7;
+    internal T _it8, _it9, _it10, _it11, _it12, _it13, _it14, _it15;
+    internal T _it16, _it17, _it18, _it19, _it20, _it21, _it22, _it23;
+    internal T _it24, _it25, _it26, _it27, _it28, _it29, _it30, _it31;
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index)
+    {
+#if SUPPORTS_UNSAFE
+        return ref Unsafe.Add(ref _it0, index);
+#else
+        switch (index)
+        {
+            case 0: return ref _it0; case 1: return ref _it1; case 2: return ref _it2; case 3: return ref _it3;
+            case 4: return ref _it4; case 5: return ref _it5; case 6: return ref _it6; case 7: return ref _it7;
+            case 8: return ref _it8; case 9: return ref _it9; case 10: return ref _it10; case 11: return ref _it11;
+            case 12: return ref _it12; case 13: return ref _it13; case 14: return ref _it14; case 15: return ref _it15;
+            case 16: return ref _it16; case 17: return ref _it17; case 18: return ref _it18; case 19: return ref _it19;
+            case 20: return ref _it20; case 21: return ref _it21; case 22: return ref _it22; case 23: return ref _it23;
+            case 24: return ref _it24; case 25: return ref _it25; case 26: return ref _it26; case 27: return ref _it27;
+            case 28: return ref _it28; case 29: return ref _it29; case 30: return ref _it30; default: return ref _it31;
+        }
+#endif
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    public ref T this[int index]
+    {
+        [MethodImpl((MethodImplOptions)256)]
+        get => ref (uint)index < 32u ? ref GetSurePresentRef(index) : ref Stack.ThrowIndexOutOfBounds<T>(index, 32);
+    }
+
+#if SUPPORTS_CREATE_SPAN
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public Span<T> AsSpan() => MemoryMarshal.CreateSpan(ref _it0, 32);
+#endif
+}
+
+/// <summary>Inline stack buffer for 64 items.</summary>
+#if NET8_0_OR_GREATER
+public struct Stack64<T> : IStack<T, Size64, Stack64<T>>
+{
+    [InlineArray(64)]
+    private struct Buffer { internal T _it0; }
+    private Buffer _buf;
+
+    /// <inheritdoc/>
+    public int Capacity => 64;
+    /// <inheritdoc/>
+    public int Count => 64;
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index) => ref Unsafe.Add(ref _buf._it0, index);
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    public ref T this[int index]
+    {
+        [MethodImpl((MethodImplOptions)256)]
+        get => ref (uint)index < 64u ? ref Unsafe.Add(ref _buf._it0, index) : ref Stack.ThrowIndexOutOfBounds<T>(index, 64);
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public Span<T> AsSpan() => MemoryMarshal.CreateSpan(ref _buf._it0, 64);
+}
+#else
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public struct Stack64<T> : IStack<T, Size64, Stack64<T>>
+{
+    /// <inheritdoc/>
+    public int Capacity => 64;
+    /// <inheritdoc/>
+    public int Count => 64;
+
+    internal Stack32<T> _lo, _hi;
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index) =>
+        ref index < 32 ? ref _lo.GetSurePresentRef(index) : ref _hi.GetSurePresentRef(index - 32);
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    public ref T this[int index]
+    {
+        [MethodImpl((MethodImplOptions)256)]
+        get => ref (uint)index < 64u ? ref GetSurePresentRef(index) : ref Stack.ThrowIndexOutOfBounds<T>(index, 64);
+    }
+}
+#endif
+
+/// <summary>Array pooling policy for <see cref="SmallList{T,TStack,TPool}"/>.</summary>
+public interface ISmallArrayPool<T>
+{
+    /// <summary>Rents or allocates an array of at least <paramref name="minLength"/>.</summary>
+    T[] RentMinOrNew(int minLength);
+    /// <summary>Resizes an existing array to at least <paramref name="newLength"/>.</summary>
+    T[] Resize(T[] array, int newLength);
+    /// <summary>Returns an array to the pool.</summary>
+    void Free(T[] array, int usedCount);
+}
+
+/// <summary>Direct-allocation pool policy (no pooling overhead).</summary>
+public struct NoArrayPool<T> : ISmallArrayPool<T>
+{
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public T[] RentMinOrNew(int minLength) => new T[minLength];
+
+    /// <inheritdoc/>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public T[] Resize(T[] array, int newLength)
+    {
+        var newArray = new T[newLength];
+        Array.Copy(array, 0, newArray, 0, array.Length);
+        return newArray;
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Free(T[] array, int usedCount) { }
+}
+
+/// <summary>Policy for clearing array slots when returning to a pool.</summary>
+public interface IClearItems<T>
+{
+    /// <summary>Clears <paramref name="count"/> items starting at <paramref name="index"/>.</summary>
+    void Clear(T[] array, int index, int count);
+}
+
+/// <summary>No-op clear policy (e.g., for unmanaged value types).</summary>
+public struct ClearItemsNo<T> : IClearItems<T>
+{
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Clear(T[] array, int index, int count) { }
+}
+
+/// <summary>Clears array slots via <see cref="Array.Clear(Array, int, int)"/>.</summary>
+public struct ClearItemsFast<T> : IClearItems<T>
+{
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Clear(T[] array, int index, int count)
+    {
+        if (count > 0)
+            Array.Clear(array, index, count);
+    }
+}
+
+/// <summary>Lock-free fixed-bucket array pool for small arrays.</summary>
+public struct ProvidedArrayPool<T, TClearItems> : ISmallArrayPool<T>
+    where TClearItems : struct, IClearItems<T>
+{
+    private T[][] _arrays;
+    private int _maxArrayLength;
+
+    /// <summary>Creates a pool backed by the given slot array (slot <c>len - 1</c> caches arrays of length <c>len</c>).</summary>
+    public ProvidedArrayPool(T[][] arrays)
+    {
+        _arrays = arrays;
+        _maxArrayLength = arrays?.Length ?? 0;
+    }
+
+    /// <summary>Creates a pool backed by the given slot array up to <paramref name="maxArrayLength"/>.</summary>
+    public ProvidedArrayPool(T[][] arrays, int maxArrayLength) : this() => Init(arrays, maxArrayLength);
+
+    /// <summary>Initializes the pool with a shared slot array and maximum cached array length.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Init(T[][] arrays, int maxArrayLength)
+    {
+        _arrays = arrays;
+        _maxArrayLength = maxArrayLength;
+    }
+
+    /// <summary>Maximum array length pooled by this instance.</summary>
+    public int MaxArrayLength => _maxArrayLength;
+
+    /// <summary>Merges cached arrays from this pool back into <paramref name="target"/>.</summary>
+    public void MergeInto(ref T[][] target)
+    {
+        var source = _arrays;
+        if (target == null || target.Length == 0)
+            target = source;
+        else if (source != null && source.Length != 0)
+        {
+            if (target.Length < source.Length)
+                Array.Resize(ref target, source.Length);
+            for (var i = 0; i < source.Length; ++i)
+                if (target[i] == null)
+                {
+                    var sourceArr = source.GetSurePresentRef(i);
+                    Debug.Assert(sourceArr == null || sourceArr.Length == i + 1, "Expecting the source array to be of the right length");
+                    target[i] = sourceArr;
+                }
+        }
+    }
+
+    /// <summary>Rents an array of exact length <paramref name="exactLength"/> or allocates a new one.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public T[] RentExactOrNew(int exactLength)
+    {
+        Debug.Assert(exactLength > 0);
+        if (exactLength > _maxArrayLength)
+            return new T[exactLength];
+        if (_arrays == null)
+            _arrays = new T[_maxArrayLength][];
+        else if (_arrays.Length < _maxArrayLength)
+            Array.Resize(ref _arrays, _maxArrayLength);
+        return Interlocked.Exchange(ref _arrays[exactLength - 1], null) ?? new T[exactLength];
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public T[] RentMinOrNew(int minLength)
+    {
+        Debug.Assert(minLength > 0);
+        if (minLength > _maxArrayLength)
+            return new T[minLength];
+        if (_arrays == null)
+            _arrays = new T[_maxArrayLength][];
+        else if (_arrays.Length < _maxArrayLength)
+            Array.Resize(ref _arrays, _maxArrayLength);
+        var len = minLength;
+        while (len <= _arrays.Length)
+        {
+            var rented = Interlocked.Exchange(ref _arrays.GetSurePresentRef(len - 1), null);
+            if (rented != null)
+                return rented;
+            ++len;
+        }
+        return new T[minLength];
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public T[] Resize(T[] array, int newLength)
+    {
+        var newArray = RentMinOrNew(newLength);
+        Array.Copy(array, 0, newArray, 0, array.Length);
+        Free(array, array.Length);
+        return newArray;
+    }
+
+    /// <summary>Returns <paramref name="array"/> to the pool, clearing its full length via <typeparamref name="TClearItems"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void ReuseIfPossible(T[] array) => Free(array, array?.Length ?? 0);
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Free(T[] array, int usedCount)
+    {
+        var arrays = _arrays;
+        if (array != null && arrays != null && array.Length > 0 && array.Length <= arrays.Length)
+        {
+            default(TClearItems).Clear(array, 0, usedCount);
+            Interlocked.Exchange(ref arrays[array.Length - 1], array);
+        }
+    }
+}
+
+/// <summary>Abstraction over a hybrid stack+heap small list.</summary>
+public interface ISmallList<T> : IIndexed<T>, IEnumerable<T>
+{
+    /// <summary>Appends a default item and returns a ref to it.</summary>
+    [UnscopedRef]
+    ref T AddDefaultAndGetRef();
+    /// <summary>Appends an item and returns its index.</summary>
+    int Add(in T item);
+    /// <summary>Finds the index of <paramref name="item"/> or returns -1.</summary>
+    int TryGetIndex<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T>;
+    /// <summary>Removes the last item.</summary>
+    void RemoveLastSurePresent();
+    /// <summary>Clears the list.</summary>
+    void Clear();
+    /// <summary>Copies items into an existing array.</summary>
+    void CopyToArray(T[] arr, int copyToIndex = 0, int copyCount = -1);
+    /// <summary>Copies items into a new array.</summary>
+    T[] CopyToNewArray(int copyToIndex = 0, int copyCount = -1);
+}
+
+/// <summary>Hybrid stack+heap list with configurable inline capacity and array pooling policy.</summary>
+public struct SmallList<T, TStack, TPool> : ISmallList<T>
+    where TStack : struct, IStack<T, TStack>
+    where TPool : struct, ISmallArrayPool<T>
+{
+    /// <summary>Number of used items.</summary>
+    public int Count { get => _count; set => _count = value; }
+    private int _count;
+
+    /// <summary>Array pooling policy.</summary>
+    public TPool Pool;
+
+#pragma warning disable CS0649
+    /// <summary>Inline stack buffer.</summary>
+    public TStack Stack;
+#pragma warning restore CS0649
+
+    /// <summary>Heap overflow array for items at indices &gt;= <c>Stack.Capacity</c>.</summary>
+    public T[] Rest;
+
+    /// <summary>Pre-sizes <see cref="Count"/> and allocates heap overflow if needed.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void InitCount(int count)
+    {
+        Debug.Assert(count >= 0);
+        Debug.Assert(_count == 0);
+        var heapCount = count - Stack.Capacity;
+        if (heapCount > 0)
+            Rest = Pool.RentMinOrNew(heapCount);
+        _count = count;
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index)
+    {
+        Debug.Assert((uint)index < (uint)_count);
+        if (index < Stack.Capacity)
+            return ref Stack.GetSurePresentRef(index);
+        Debug.Assert(Rest != null);
+        return ref Rest.GetSurePresentRef(index - Stack.Capacity);
+    }
+
+    /// <summary>Alias for <see cref="GetSurePresentRef"/>.</summary>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentItemRef(int index) => ref GetSurePresentRef(index);
+
+    /// <summary>Direct ref to index 0 on stack without stack-or-heap branch.</summary>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef0()
+    {
+        Debug.Assert(_count > 0);
+        return ref Stack.GetSurePresentRef(0);
+    }
+
+    /// <summary>Direct ref to index 1 on stack without stack-or-heap branch.</summary>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef1()
+    {
+        Debug.Assert(_count > 1);
+        return ref Stack.GetSurePresentRef(1);
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    public ref T this[int index]
+    {
+        [MethodImpl((MethodImplOptions)256)]
+        get
+        {
+            if ((uint)index >= (uint)_count)
+                return ref SmallList.ThrowIndexOutOfBounds<T>(index, _count);
+            var stackCap = Stack.Capacity;
+            if (index < stackCap)
+                return ref Stack.GetSurePresentRef(index);
+            return ref Rest.GetSurePresentRef(index - stackCap);
+        }
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T AddDefaultAndGetRef()
+    {
+        var index = _count++;
+        var stackCap = Stack.Capacity;
+        if (index < stackCap)
+            return ref Stack.GetSurePresentRef(index);
+        return ref SmallList.AddDefaultAndGetRef(ref Rest, ref Pool, index - stackCap,
+            stackCap >= SmallList.DefaultInitialCapacity ? stackCap : SmallList.DefaultInitialCapacity);
+    }
+
+    /// <summary>Appends a default item and outputs its index.</summary>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T AddDefaultAndGetRef(out int index)
+    {
+        index = _count++;
+        var stackCap = Stack.Capacity;
+        if (index < stackCap)
+            return ref Stack.GetSurePresentRef(index);
+        return ref SmallList.AddDefaultAndGetRef(ref Rest, ref Pool, index - stackCap,
+            stackCap >= SmallList.DefaultInitialCapacity ? stackCap : SmallList.DefaultInitialCapacity);
+    }
+
+    /// <summary>Appends an item and returns a ref to its slot.</summary>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T AddAndGetRef(in T item)
+    {
+        ref var r = ref AddDefaultAndGetRef();
+        r = item;
+        return ref r;
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public int Add(in T item)
+    {
+        var index = _count++;
+        var stackCap = Stack.Capacity;
+        if (index < stackCap)
+            Stack.GetSurePresentRef(index) = item;
+        else
+            SmallList.AddDefaultAndGetRef(ref Rest, ref Pool, index - stackCap,
+                stackCap >= SmallList.DefaultInitialCapacity ? stackCap : SmallList.DefaultInitialCapacity) = item;
+        return index;
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public int TryGetIndex<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T>
+    {
+        var count = _count;
+        if (count != 0)
+        {
+            var stackCap = Stack.Capacity;
+            var stackLimit = count < stackCap ? count : stackCap;
+            for (var i = 0; i < stackLimit; ++i)
+                if (eq.Equals(item, Stack.GetSurePresentRef(i)))
+                    return i;
+            if (count > stackCap)
+            {
+                var rest = Rest;
+                var restCount = count - stackCap;
+                for (var i = 0; i < restCount; ++i)
+                    if (eq.Equals(item, rest.GetSurePresentRef(i)))
+                        return stackCap + i;
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>Returns <see langword="true"/> if <paramref name="item"/> is present in the list.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public bool Contains<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> =>
+        TryGetIndex(in item, eq) != -1;
+
+    /// <summary>Returns the existing index of <paramref name="item"/> or appends it and returns the new index.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public int GetIndexOrAdd<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T>
+    {
+        var i = TryGetIndex(in item, eq);
+        return i != -1 ? i : Add(in item);
+    }
+
+    /// <summary>Truncates the list to <paramref name="newCount"/>, clearing vacated slots.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Truncate(int newCount)
+    {
+        Debug.Assert((uint)newCount <= (uint)_count);
+        for (var i = newCount; i < _count; ++i)
+            GetSurePresentRef(i) = default;
+        _count = newCount;
+    }
+
+    /// <summary>Compacts the list in place, keeping only items for which <paramref name="keep"/> returns <see langword="true"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void FilterInPlace(Func<T, bool> keep)
+    {
+        var count = _count;
+        var write = 0;
+        for (var i = 0; i < count; ++i)
+        {
+            ref var x = ref GetSurePresentRef(i);
+            if (keep(x))
+            {
+                if (write != i)
+                    GetSurePresentRef(write) = x;
+                ++write;
+            }
+        }
+        if (write < count)
+            Truncate(write);
+    }
+
+    /// <summary>Compacts the list in place with ref state (zero closure allocation), keeping only matching items.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void FilterInPlace<TState>(ref TState state, RefPredicate<T, TState> keep)
+    {
+        var count = _count;
+        var write = 0;
+        for (var i = 0; i < count; ++i)
+        {
+            ref var x = ref GetSurePresentRef(i);
+            if (keep(in x, ref state))
+            {
+                if (write != i)
+                    GetSurePresentRef(write) = x;
+                ++write;
+            }
+        }
+        if (write < count)
+            Truncate(write);
+    }
+
+    /// <summary>
+    /// Sorts the list in place using <typeparamref name="TCompare"/>: zero-allocation stable insertion sort for &lt;= 32 items,
+    /// falling back to <see cref="Array.Sort{T}(T[], IComparer{T})"/> for larger lists.
+    /// </summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Sort<TCompare>(TCompare compare = default) where TCompare : struct, ICompare<T>
+    {
+        var count = _count;
+        if (count < 2)
+            return;
+        if (count <= 32)
+        {
+            for (var i = 1; i < count; ++i)
+            {
+                var cur = GetSurePresentRef(i);
+                var j = i - 1;
+                while (j >= 0 && compare.Compare(in GetSurePresentRef(j), in cur) > 0)
+                {
+                    GetSurePresentRef(j + 1) = GetSurePresentRef(j);
+                    --j;
+                }
+                if (j + 1 != i)
+                    GetSurePresentRef(j + 1) = cur;
+            }
+            return;
+        }
+        SortLarge(compare);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void SortLarge<TCompare>(TCompare compare) where TCompare : struct, ICompare<T>
+    {
+#if NET8_0_OR_GREATER
+        if (_count <= Stack.Capacity)
+        {
+            MemoryExtensions.Sort(Stack.AsSpan().Slice(0, _count), new StructCompareAdapter<TCompare>(compare));
+            return;
+        }
+#endif
+        var arr = CopyToNewArray();
+        Array.Sort(arr, new CompareAdapter<TCompare>(compare));
+        var stackCap = Stack.Capacity;
+        var stackCount = arr.Length < stackCap ? arr.Length : stackCap;
+#if SUPPORTS_CREATE_SPAN
+        arr.AsSpan(0, stackCount).CopyTo(Stack.AsSpan());
+#else
+        for (var i = 0; i < stackCount; ++i)
+            Stack.GetSurePresentRef(i) = arr[i];
+#endif
+        var restCount = arr.Length - stackCap;
+        if (restCount > 0)
+            Array.Copy(arr, stackCap, Rest, 0, restCount);
+    }
+
+#if NET8_0_OR_GREATER
+    private readonly struct StructCompareAdapter<TCompare> : IComparer<T> where TCompare : struct, ICompare<T>
+    {
+        private readonly TCompare _compare;
+        public StructCompareAdapter(TCompare compare) => _compare = compare;
+        [MethodImpl((MethodImplOptions)256)]
+        public int Compare(T x, T y) => _compare.Compare(in x, in y);
+    }
+#endif
+
+    private sealed class CompareAdapter<TCompare> : IComparer<T> where TCompare : struct, ICompare<T>
+    {
+        private readonly TCompare _compare;
+        public CompareAdapter(TCompare compare) => _compare = compare;
+        public int Compare(T x, T y) => _compare.Compare(in x, in y);
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Clear()
+    {
+        Stack = default;
+        var restCount = _count - Stack.Capacity;
+        if (restCount > 0)
+            Array.Clear(Rest, 0, restCount);
+        _count = 0;
+    }
+
+    /// <summary>Returns the heap overflow array to the pool.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void FreePooled()
+    {
+        if (Rest != null)
+        {
+            Pool.Free(Rest, _count > Stack.Capacity ? _count - Stack.Capacity : 0);
+            Rest = null;
+        }
+        Stack = default;
+        _count = 0;
+    }
+
+    /// <summary>Returns a ref to the last item.</summary>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetLastSurePresentItem()
+    {
+        Debug.Assert(_count != 0);
+        return ref GetSurePresentRef(_count - 1);
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void RemoveLastSurePresent()
+    {
+        Debug.Assert(_count != 0);
+        GetSurePresentRef(_count - 1) = default;
+        --_count;
+    }
+
+    /// <inheritdoc/>
+    public void CopyToArray(T[] arr, int copyToIndex = 0, int copyCount = -1)
+    {
+        var count = copyCount == -1 ? _count : copyCount;
+        if (count == 0)
+            return;
+        var stackCap = Stack.Capacity;
+        var stackCount = count < stackCap ? count : stackCap;
+#if SUPPORTS_CREATE_SPAN
+        Stack.AsSpan().Slice(0, stackCount).CopyTo(arr.AsSpan(copyToIndex));
+#else
+        for (var i = 0; i < stackCount; ++i)
+            arr[copyToIndex + i] = Stack.GetSurePresentRef(i);
+#endif
+        var restCount = count - stackCap;
+        if (restCount > 0)
+            Array.Copy(Rest, 0, arr, copyToIndex + stackCap, restCount);
+    }
+
+    /// <summary>Returns a ref to the last item; assumes non-empty.</summary>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetLastSurePresentRef()
+    {
+        Debug.Assert(_count > 0, "SmallList.GetLastSurePresentRef: Expecting that the list is not empty");
+        return ref GetSurePresentRef(_count - 1);
+    }
+
+    /// <summary>Decrements count if non-empty without clearing the removed slot.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void TryRemoveLastNoDrop()
+    {
+        if (_count > 0)
+            --_count;
+    }
+
+    /// <summary>Pops and returns the last item without clearing its slot.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public T PopLastNoDrop()
+    {
+        Debug.Assert(_count > 0, "SmallList.PopLastNoDrop: Expecting that the list is not empty");
+        return GetSurePresentRef(--_count);
+    }
+
+    /// <inheritdoc/>
+    public T[] CopyToNewArray(int copyToIndex = 0, int copyCount = -1)
+    {
+        var count = copyCount == -1 ? _count : copyCount;
+        if (count == 0)
+            return Array.Empty<T>();
+        var arr = new T[copyToIndex + count];
+        CopyToArray(arr, copyToIndex, count);
+        return arr;
+    }
+
+    /// <summary>Returns a struct enumerator over used items.</summary>
+    public SmallListEnumerator<T, TStack> GetEnumerator() => new SmallListEnumerator<T, TStack>(Stack, Rest, _count);
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+/// <summary>Struct enumerator for <see cref="SmallList{T,TStack,TPool}"/>.</summary>
+public struct SmallListEnumerator<T, TStack> : IEnumerator<T>, IEnumerator
+    where TStack : struct, IStack<T, TStack>
+{
+    private TStack _stack;
+    private readonly T[] _rest;
+    private readonly int _count;
+    private int _index;
+
+    internal SmallListEnumerator(TStack stack, T[] rest, int count)
+    {
+        _stack = stack;
+        _rest = rest;
+        _count = count;
+        _index = -1;
+    }
+
+    /// <inheritdoc/>
+    public T Current => _index < _stack.Capacity ? _stack.GetSurePresentRef(_index) : _rest.GetSurePresentRef(_index - _stack.Capacity);
+    object IEnumerator.Current => Current;
+    /// <inheritdoc/>
+    public bool MoveNext() => ++_index < _count;
+    /// <inheritdoc/>
+    public void Reset() => _index = -1;
+    /// <inheritdoc/>
+    public void Dispose() { }
+}
+
+/// <summary>Convenience hybrid list keeping up to 2 items inline on stack.</summary>
+public struct SmallList2<T> : IEnumerable<T>
+{
+    /// <summary>Underlying list.</summary>
+    public SmallList<T, Stack2<T>, NoArrayPool<T>> List;
+    /// <summary>Number of items.</summary>
+    public int Count => List.Count;
+    /// <summary>Indexed access by ref.</summary>
+    [UnscopedRef] public ref T this[int index] => ref List[index];
+    /// <summary>Unchecked ref access.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Alias for <see cref="GetSurePresentRef"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentItemRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Pre-sizes <see cref="Count"/> and allocates heap overflow if needed.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void InitCount(int count) => List.InitCount(count);
+    /// <summary>Appends an item and returns its index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int Add(in T item) => List.Add(in item);
+    /// <summary>Appends a default item and returns a ref to it.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T AddDefaultAndGetRef() => ref List.AddDefaultAndGetRef();
+    /// <summary>Appends a default item.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void AddDefault() => _ = List.AddDefaultAndGetRef();
+    /// <summary>Returns the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public T GetLastSurePresentItem() => List.GetLastSurePresentRef();
+    /// <summary>Returns a ref to the last item; assumes non-empty.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetLastSurePresentRef() => ref List.GetLastSurePresentRef();
+    /// <summary>Removes and clears the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void RemoveLastSurePresentItem() => List.RemoveLastSurePresent();
+    /// <summary>Finds item index or returns -1.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int TryGetIndex<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.TryGetIndex(in item, eq);
+    /// <summary>Returns <see langword="true"/> if <paramref name="item"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.Contains(in item, eq);
+    /// <summary>Finds item index or appends and returns its new index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int GetIndexOrAdd<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.GetIndexOrAdd(in item, eq);
+    /// <summary>Truncates the list to <paramref name="newCount"/>, clearing vacated slots.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Truncate(int newCount) => List.Truncate(newCount);
+    /// <summary>Compacts the list in place, keeping items matching <paramref name="keep"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace(Func<T, bool> keep) => List.FilterInPlace(keep);
+    /// <summary>Compacts the list in place with ref state, keeping matching items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace<TState>(ref TState state, RefPredicate<T, TState> keep) => List.FilterInPlace(ref state, keep);
+    /// <summary>Sorts the list in place using <typeparamref name="TCompare"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Sort<TCompare>(TCompare compare = default) where TCompare : struct, ICompare<T> => List.Sort(compare);
+    /// <summary>Populates with 1 item.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Populate1(T it0) { List.Clear(); List.Add(in it0); }
+    /// <summary>Populates with 2 items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Populate2(T it0, T it1) { List.Clear(); List.Add(in it0); List.Add(in it1); }
+    /// <summary>Populates with 2+ items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Populate(T it0, T it1, params T[] rest) { Populate2(it0, it1); if (rest != null) for (var i = 0; i < rest.Length; ++i) List.Add(in rest[i]); }
+    /// <summary>Populates from an <see cref="IReadOnlyList{T}"/>.</summary>
+    public void Populate<TList>(TList items) where TList : IReadOnlyList<T> { List.Clear(); var n = items.Count; for (var i = 0; i < n; ++i) { var it = items[i]; List.Add(in it); } }
+    /// <summary>Clears the list.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => List.Clear();
+    /// <summary>Copies items into an existing array.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void CopyToArray(T[] arr, int copyToIndex = 0, int copyCount = -1) => List.CopyToArray(arr, copyToIndex, copyCount);
+    /// <summary>Copies items to a new array.</summary>
+    public T[] ToArray() => List.CopyToNewArray();
+    /// <summary>Copies items to a new array.</summary>
+    public T[] CopyToNewArray(int copyToIndex = 0, int copyCount = -1) => List.CopyToNewArray(copyToIndex, copyCount);
+    /// <summary>Returns this list for allocation-free <see langword="foreach"/> enumeration.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallList2<T> Enumerate() => this;
+    /// <summary>Returns a struct enumerator.</summary>
+    public SmallListEnumerator<T, Stack2<T>> GetEnumerator() => List.GetEnumerator();
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+/// <summary>Convenience hybrid list keeping up to 4 items inline on stack.</summary>
+public struct SmallList4<T> : IEnumerable<T>
+{
+    /// <summary>Underlying list.</summary>
+    public SmallList<T, Stack4<T>, NoArrayPool<T>> List;
+    /// <summary>Number of items.</summary>
+    public int Count => List.Count;
+    /// <summary>Indexed access by ref.</summary>
+    [UnscopedRef] public ref T this[int index] => ref List[index];
+    /// <summary>Unchecked ref access.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Alias for <see cref="GetSurePresentRef"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentItemRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Pre-sizes <see cref="Count"/> and allocates heap overflow if needed.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void InitCount(int count) => List.InitCount(count);
+    /// <summary>Appends an item and returns its index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int Add(in T item) => List.Add(in item);
+    /// <summary>Appends a default item and returns a ref to it.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T AddDefaultAndGetRef() => ref List.AddDefaultAndGetRef();
+    /// <summary>Appends a default item.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void AddDefault() => _ = List.AddDefaultAndGetRef();
+    /// <summary>Returns the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public T GetLastSurePresentItem() => List.GetLastSurePresentRef();
+    /// <summary>Returns a ref to the last item; assumes non-empty.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetLastSurePresentRef() => ref List.GetLastSurePresentRef();
+    /// <summary>Removes and clears the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void RemoveLastSurePresentItem() => List.RemoveLastSurePresent();
+    /// <summary>Finds item index or returns -1.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int TryGetIndex<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.TryGetIndex(in item, eq);
+    /// <summary>Returns <see langword="true"/> if <paramref name="item"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.Contains(in item, eq);
+    /// <summary>Finds item index or appends and returns its new index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int GetIndexOrAdd<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.GetIndexOrAdd(in item, eq);
+    /// <summary>Truncates the list to <paramref name="newCount"/>, clearing vacated slots.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Truncate(int newCount) => List.Truncate(newCount);
+    /// <summary>Compacts the list in place, keeping items matching <paramref name="keep"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace(Func<T, bool> keep) => List.FilterInPlace(keep);
+    /// <summary>Compacts the list in place with ref state, keeping matching items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace<TState>(ref TState state, RefPredicate<T, TState> keep) => List.FilterInPlace(ref state, keep);
+    /// <summary>Sorts the list in place using <typeparamref name="TCompare"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Sort<TCompare>(TCompare compare = default) where TCompare : struct, ICompare<T> => List.Sort(compare);
+    /// <summary>Populates with 1 item.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Populate1(T it0) { List.Clear(); List.Add(in it0); }
+    /// <summary>Populates with 2 items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Populate2(T it0, T it1) { List.Clear(); List.Add(in it0); List.Add(in it1); }
+    /// <summary>Populates with 3 items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Populate3(T it0, T it1, T it2) { List.Clear(); List.Add(in it0); List.Add(in it1); List.Add(in it2); }
+    /// <summary>Populates with 4 items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Populate4(T it0, T it1, T it2, T it3) { List.Clear(); List.Add(in it0); List.Add(in it1); List.Add(in it2); List.Add(in it3); }
+    /// <summary>Populates with 4+ items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Populate(T it0, T it1, T it2, T it3, params T[] rest) { Populate4(it0, it1, it2, it3); if (rest != null) for (var i = 0; i < rest.Length; ++i) List.Add(in rest[i]); }
+    /// <summary>Populates from an <see cref="IReadOnlyList{T}"/>.</summary>
+    public void Populate<TList>(TList items) where TList : IReadOnlyList<T> { List.Clear(); var n = items.Count; for (var i = 0; i < n; ++i) { var it = items[i]; List.Add(in it); } }
+    /// <summary>Clears the list.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => List.Clear();
+    /// <summary>Copies items into an existing array.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void CopyToArray(T[] arr, int copyToIndex = 0, int copyCount = -1) => List.CopyToArray(arr, copyToIndex, copyCount);
+    /// <summary>Copies items to a new array.</summary>
+    public T[] ToArray() => List.CopyToNewArray();
+    /// <summary>Copies items to a new array.</summary>
+    public T[] CopyToNewArray(int copyToIndex = 0, int copyCount = -1) => List.CopyToNewArray(copyToIndex, copyCount);
+    /// <summary>Returns this list for allocation-free <see langword="foreach"/> enumeration.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallList4<T> Enumerate() => this;
+    /// <summary>Returns a struct enumerator.</summary>
+    public SmallListEnumerator<T, Stack4<T>> GetEnumerator() => List.GetEnumerator();
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+/// <summary>Convenience hybrid list keeping up to 8 items inline on stack.</summary>
+public struct SmallList8<T> : IEnumerable<T>
+{
+    /// <summary>Underlying list.</summary>
+    public SmallList<T, Stack8<T>, NoArrayPool<T>> List;
+    /// <summary>Number of items.</summary>
+    public int Count => List.Count;
+    /// <summary>Indexed access by ref.</summary>
+    [UnscopedRef] public ref T this[int index] => ref List[index];
+    /// <summary>Unchecked ref access.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Alias for <see cref="GetSurePresentRef"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentItemRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Pre-sizes <see cref="Count"/> and allocates heap overflow if needed.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void InitCount(int count) => List.InitCount(count);
+    /// <summary>Appends an item and returns its index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int Add(in T item) => List.Add(in item);
+    /// <summary>Appends a default item and returns a ref to it.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T AddDefaultAndGetRef() => ref List.AddDefaultAndGetRef();
+    /// <summary>Appends a default item.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void AddDefault() => _ = List.AddDefaultAndGetRef();
+    /// <summary>Returns the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public T GetLastSurePresentItem() => List.GetLastSurePresentRef();
+    /// <summary>Returns a ref to the last item; assumes non-empty.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetLastSurePresentRef() => ref List.GetLastSurePresentRef();
+    /// <summary>Removes and clears the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void RemoveLastSurePresentItem() => List.RemoveLastSurePresent();
+    /// <summary>Finds item index or returns -1.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int TryGetIndex<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.TryGetIndex(in item, eq);
+    /// <summary>Returns <see langword="true"/> if <paramref name="item"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.Contains(in item, eq);
+    /// <summary>Finds item index or appends and returns its new index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int GetIndexOrAdd<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.GetIndexOrAdd(in item, eq);
+    /// <summary>Truncates the list to <paramref name="newCount"/>, clearing vacated slots.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Truncate(int newCount) => List.Truncate(newCount);
+    /// <summary>Compacts the list in place, keeping items matching <paramref name="keep"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace(Func<T, bool> keep) => List.FilterInPlace(keep);
+    /// <summary>Compacts the list in place with ref state, keeping matching items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace<TState>(ref TState state, RefPredicate<T, TState> keep) => List.FilterInPlace(ref state, keep);
+    /// <summary>Sorts the list in place using <typeparamref name="TCompare"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Sort<TCompare>(TCompare compare = default) where TCompare : struct, ICompare<T> => List.Sort(compare);
+    /// <summary>Populates from an <see cref="IReadOnlyList{T}"/>.</summary>
+    public void Populate<TList>(TList items) where TList : IReadOnlyList<T> { List.Clear(); var n = items.Count; for (var i = 0; i < n; ++i) { var it = items[i]; List.Add(in it); } }
+    /// <summary>Clears the list.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => List.Clear();
+    /// <summary>Copies items into an existing array.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void CopyToArray(T[] arr, int copyToIndex = 0, int copyCount = -1) => List.CopyToArray(arr, copyToIndex, copyCount);
+    /// <summary>Copies items to a new array.</summary>
+    public T[] ToArray() => List.CopyToNewArray();
+    /// <summary>Copies items to a new array.</summary>
+    public T[] CopyToNewArray(int copyToIndex = 0, int copyCount = -1) => List.CopyToNewArray(copyToIndex, copyCount);
+    /// <summary>Returns this list for allocation-free <see langword="foreach"/> enumeration.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallList8<T> Enumerate() => this;
+    /// <summary>Returns a struct enumerator.</summary>
+    public SmallListEnumerator<T, Stack8<T>> GetEnumerator() => List.GetEnumerator();
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+/// <summary>Convenience hybrid list keeping up to 16 items inline on stack.</summary>
+public struct SmallList16<T> : IEnumerable<T>
+{
+    /// <summary>Underlying list.</summary>
+    public SmallList<T, Stack16<T>, NoArrayPool<T>> List;
+    /// <summary>Number of items.</summary>
+    public int Count => List.Count;
+    /// <summary>Indexed access by ref.</summary>
+    [UnscopedRef] public ref T this[int index] => ref List[index];
+    /// <summary>Unchecked ref access.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Alias for <see cref="GetSurePresentRef"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentItemRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Pre-sizes <see cref="Count"/> and allocates heap overflow if needed.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void InitCount(int count) => List.InitCount(count);
+    /// <summary>Appends an item and returns its index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int Add(in T item) => List.Add(in item);
+    /// <summary>Appends a default item and returns a ref to it.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T AddDefaultAndGetRef() => ref List.AddDefaultAndGetRef();
+    /// <summary>Appends a default item.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void AddDefault() => _ = List.AddDefaultAndGetRef();
+    /// <summary>Returns the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public T GetLastSurePresentItem() => List.GetLastSurePresentRef();
+    /// <summary>Returns a ref to the last item; assumes non-empty.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetLastSurePresentRef() => ref List.GetLastSurePresentRef();
+    /// <summary>Removes and clears the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void RemoveLastSurePresentItem() => List.RemoveLastSurePresent();
+    /// <summary>Finds item index or returns -1.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int TryGetIndex<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.TryGetIndex(in item, eq);
+    /// <summary>Returns <see langword="true"/> if <paramref name="item"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.Contains(in item, eq);
+    /// <summary>Finds item index or appends and returns its new index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int GetIndexOrAdd<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.GetIndexOrAdd(in item, eq);
+    /// <summary>Truncates the list to <paramref name="newCount"/>, clearing vacated slots.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Truncate(int newCount) => List.Truncate(newCount);
+    /// <summary>Compacts the list in place, keeping items matching <paramref name="keep"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace(Func<T, bool> keep) => List.FilterInPlace(keep);
+    /// <summary>Compacts the list in place with ref state, keeping matching items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace<TState>(ref TState state, RefPredicate<T, TState> keep) => List.FilterInPlace(ref state, keep);
+    /// <summary>Sorts the list in place using <typeparamref name="TCompare"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Sort<TCompare>(TCompare compare = default) where TCompare : struct, ICompare<T> => List.Sort(compare);
+    /// <summary>Populates from an <see cref="IReadOnlyList{T}"/>.</summary>
+    public void Populate<TList>(TList items) where TList : IReadOnlyList<T> { List.Clear(); var n = items.Count; for (var i = 0; i < n; ++i) { var it = items[i]; List.Add(in it); } }
+    /// <summary>Clears the list.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => List.Clear();
+    /// <summary>Copies items into an existing array.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void CopyToArray(T[] arr, int copyToIndex = 0, int copyCount = -1) => List.CopyToArray(arr, copyToIndex, copyCount);
+    /// <summary>Copies items to a new array.</summary>
+    public T[] ToArray() => List.CopyToNewArray();
+    /// <summary>Copies items to a new array.</summary>
+    public T[] CopyToNewArray(int copyToIndex = 0, int copyCount = -1) => List.CopyToNewArray(copyToIndex, copyCount);
+    /// <summary>Returns this list for allocation-free <see langword="foreach"/> enumeration.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallList16<T> Enumerate() => this;
+    /// <summary>Returns a struct enumerator.</summary>
+    public SmallListEnumerator<T, Stack16<T>> GetEnumerator() => List.GetEnumerator();
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+/// <summary>Convenience hybrid list keeping up to 32 items inline on stack.</summary>
+public struct SmallList32<T> : IEnumerable<T>
+{
+    /// <summary>Underlying list.</summary>
+    public SmallList<T, Stack32<T>, NoArrayPool<T>> List;
+    /// <summary>Number of items.</summary>
+    public int Count => List.Count;
+    /// <summary>Indexed access by ref.</summary>
+    [UnscopedRef] public ref T this[int index] => ref List[index];
+    /// <summary>Unchecked ref access.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Alias for <see cref="GetSurePresentRef"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentItemRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Pre-sizes <see cref="Count"/> and allocates heap overflow if needed.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void InitCount(int count) => List.InitCount(count);
+    /// <summary>Appends an item and returns its index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int Add(in T item) => List.Add(in item);
+    /// <summary>Appends a default item and returns a ref to it.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T AddDefaultAndGetRef() => ref List.AddDefaultAndGetRef();
+    /// <summary>Appends a default item.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void AddDefault() => _ = List.AddDefaultAndGetRef();
+    /// <summary>Returns the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public T GetLastSurePresentItem() => List.GetLastSurePresentRef();
+    /// <summary>Returns a ref to the last item; assumes non-empty.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetLastSurePresentRef() => ref List.GetLastSurePresentRef();
+    /// <summary>Removes and clears the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void RemoveLastSurePresentItem() => List.RemoveLastSurePresent();
+    /// <summary>Finds item index or returns -1.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int TryGetIndex<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.TryGetIndex(in item, eq);
+    /// <summary>Returns <see langword="true"/> if <paramref name="item"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.Contains(in item, eq);
+    /// <summary>Finds item index or appends and returns its new index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int GetIndexOrAdd<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.GetIndexOrAdd(in item, eq);
+    /// <summary>Truncates the list to <paramref name="newCount"/>, clearing vacated slots.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Truncate(int newCount) => List.Truncate(newCount);
+    /// <summary>Compacts the list in place, keeping items matching <paramref name="keep"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace(Func<T, bool> keep) => List.FilterInPlace(keep);
+    /// <summary>Compacts the list in place with ref state, keeping matching items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace<TState>(ref TState state, RefPredicate<T, TState> keep) => List.FilterInPlace(ref state, keep);
+    /// <summary>Sorts the list in place using <typeparamref name="TCompare"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Sort<TCompare>(TCompare compare = default) where TCompare : struct, ICompare<T> => List.Sort(compare);
+    /// <summary>Populates from an <see cref="IReadOnlyList{T}"/>.</summary>
+    public void Populate<TList>(TList items) where TList : IReadOnlyList<T> { List.Clear(); var n = items.Count; for (var i = 0; i < n; ++i) { var it = items[i]; List.Add(in it); } }
+    /// <summary>Clears the list.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => List.Clear();
+    /// <summary>Copies items into an existing array.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void CopyToArray(T[] arr, int copyToIndex = 0, int copyCount = -1) => List.CopyToArray(arr, copyToIndex, copyCount);
+    /// <summary>Copies items to a new array.</summary>
+    public T[] ToArray() => List.CopyToNewArray();
+    /// <summary>Copies items to a new array.</summary>
+    public T[] CopyToNewArray(int copyToIndex = 0, int copyCount = -1) => List.CopyToNewArray(copyToIndex, copyCount);
+    /// <summary>Returns this list for allocation-free <see langword="foreach"/> enumeration.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallList32<T> Enumerate() => this;
+    /// <summary>Returns a struct enumerator.</summary>
+    public SmallListEnumerator<T, Stack32<T>> GetEnumerator() => List.GetEnumerator();
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+/// <summary>Convenience hybrid list keeping up to 64 items inline on stack.</summary>
+public struct SmallList64<T> : IEnumerable<T>
+{
+    /// <summary>Underlying list.</summary>
+    public SmallList<T, Stack64<T>, NoArrayPool<T>> List;
+    /// <summary>Number of items.</summary>
+    public int Count => List.Count;
+    /// <summary>Indexed access by ref.</summary>
+    [UnscopedRef] public ref T this[int index] => ref List[index];
+    /// <summary>Unchecked ref access.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Alias for <see cref="GetSurePresentRef"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetSurePresentItemRef(int index) => ref List.GetSurePresentRef(index);
+    /// <summary>Pre-sizes <see cref="Count"/> and allocates heap overflow if needed.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void InitCount(int count) => List.InitCount(count);
+    /// <summary>Appends an item and returns its index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int Add(in T item) => List.Add(in item);
+    /// <summary>Appends a default item and returns a ref to it.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T AddDefaultAndGetRef() => ref List.AddDefaultAndGetRef();
+    /// <summary>Appends a default item.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void AddDefault() => _ = List.AddDefaultAndGetRef();
+    /// <summary>Returns the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public T GetLastSurePresentItem() => List.GetLastSurePresentRef();
+    /// <summary>Returns a ref to the last item; assumes non-empty.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref T GetLastSurePresentRef() => ref List.GetLastSurePresentRef();
+    /// <summary>Removes and clears the last item; assumes non-empty.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void RemoveLastSurePresentItem() => List.RemoveLastSurePresent();
+    /// <summary>Finds item index or returns -1.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int TryGetIndex<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.TryGetIndex(in item, eq);
+    /// <summary>Returns <see langword="true"/> if <paramref name="item"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.Contains(in item, eq);
+    /// <summary>Finds item index or appends and returns its new index.</summary>
+    [MethodImpl((MethodImplOptions)256)] public int GetIndexOrAdd<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => List.GetIndexOrAdd(in item, eq);
+    /// <summary>Truncates the list to <paramref name="newCount"/>, clearing vacated slots.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Truncate(int newCount) => List.Truncate(newCount);
+    /// <summary>Compacts the list in place, keeping items matching <paramref name="keep"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace(Func<T, bool> keep) => List.FilterInPlace(keep);
+    /// <summary>Compacts the list in place with ref state, keeping matching items.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void FilterInPlace<TState>(ref TState state, RefPredicate<T, TState> keep) => List.FilterInPlace(ref state, keep);
+    /// <summary>Sorts the list in place using <typeparamref name="TCompare"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Sort<TCompare>(TCompare compare = default) where TCompare : struct, ICompare<T> => List.Sort(compare);
+    /// <summary>Populates from an <see cref="IReadOnlyList{T}"/>.</summary>
+    public void Populate<TList>(TList items) where TList : IReadOnlyList<T> { List.Clear(); var n = items.Count; for (var i = 0; i < n; ++i) { var it = items[i]; List.Add(in it); } }
+    /// <summary>Clears the list.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => List.Clear();
+    /// <summary>Copies items into an existing array.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void CopyToArray(T[] arr, int copyToIndex = 0, int copyCount = -1) => List.CopyToArray(arr, copyToIndex, copyCount);
+    /// <summary>Copies items to a new array.</summary>
+    public T[] ToArray() => List.CopyToNewArray();
+    /// <summary>Copies items to a new array.</summary>
+    public T[] CopyToNewArray(int copyToIndex = 0, int copyCount = -1) => List.CopyToNewArray(copyToIndex, copyCount);
+    /// <summary>Returns this list for allocation-free <see langword="foreach"/> enumeration.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallList64<T> Enumerate() => this;
+    /// <summary>Returns a struct enumerator.</summary>
+    public SmallListEnumerator<T, Stack64<T>> GetEnumerator() => List.GetEnumerator();
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+/// <summary>Abstraction for growable entry storage (either single reallocated array or stable-ref segmented array).</summary>
+public interface IGrowingArray<T> : ICapIndex<T>
+{
+    /// <summary>Initializes storage to hold at least <paramref name="capacity"/> slots (discards previous contents).</summary>
+    void Init(uint capacity);
+    /// <summary>Doubles capacity while preserving existing items.</summary>
+    void DoubleCapacity();
+    /// <summary>Grows capacity until at least <paramref name="capacity"/> slots are available.</summary>
+    void GrowCapacity(uint capacity);
+    /// <summary>Clears the first <paramref name="usedCount"/> slots without releasing allocated storage.</summary>
+    void Clear(int usedCount);
+}
+
+/// <summary>Growable storage backed by a single dynamically resized array. Fastest random access; refs invalidate on growth.</summary>
+public struct SingleBackingArray<T> : IGrowingArray<T>
+{
+    internal int _capacity;
+    internal T[] _entries;
+
+    /// <inheritdoc/>
+    public int Capacity => _capacity;
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Init(uint capacity)
+    {
+        var cap = capacity <= 16u ? 16 : (int)BitOps.NextPowerOfTwo(capacity);
+        _capacity = cap;
+        _entries = new T[cap];
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void DoubleCapacity()
+    {
+        if (_capacity == 0)
+        {
+            Init(16);
+            return;
+        }
+        Array.Resize(ref _entries, _capacity <<= 1);
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void GrowCapacity(uint capacity)
+    {
+        if (_capacity == 0)
+        {
+            Init(capacity);
+            return;
+        }
+        while ((uint)_capacity < capacity)
+            DoubleCapacity();
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Clear(int usedCount)
+    {
+        if (_entries != null && usedCount > 0)
+            Array.Clear(_entries, 0, usedCount < _entries.Length ? usedCount : _entries.Length);
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index)
+    {
+        Debug.Assert((uint)index < (uint)_capacity);
+        return ref _entries.GetSurePresentRef(index);
+    }
+}
+
+/// <summary>
+/// Stable-reference growable segmented array (Grr): grows by appending power-of-two segments
+/// of sizes <c>16, 32, 64, 128, ...</c> (total capacity <c>16 * (2^SegmentCount - 1)</c>).
+/// Existing segments are never copied or reallocated, so <see langword="ref"/> handles to items remain valid across growth.
+/// Random access is branchless O(1) via biased-index <c>Log2</c> with a compile-time first segment size (16 bytes struct).
+/// </summary>
+public struct Grr<T> : IGrowingArray<T>, IEnumerable<T>
+{
+    /// <summary>Log2 of the first segment size (16 items).</summary>
+    public const int FirstSegmentShift = 4;
+    /// <summary>First segment size (16 items).</summary>
+    public const int FirstSegmentCap = 1 << FirstSegmentShift;
+    private const int InitialSegmentDirLength = 4; // covers 16+32+64+128 = 240 items before directory resize
+
+    internal T[][] _segments;
+    internal int _capacity;
+    internal int _segmentCount;
+
+    /// <summary>Number of allocated segments.</summary>
+    public int SegmentCount => _segmentCount;
+
+    /// <inheritdoc/>
+    public int Capacity => _capacity;
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Init(uint capacity)
+    {
+        _segments = new T[InitialSegmentDirLength][];
+        _segments[0] = new T[FirstSegmentCap];
+        _segmentCount = 1;
+        _capacity = FirstSegmentCap;
+        while ((uint)_capacity < capacity)
+            DoubleCapacity();
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void DoubleCapacity()
+    {
+        if (_segmentCount == 0)
+        {
+            Init(FirstSegmentCap);
+            return;
+        }
+        var segments = _segments;
+        if (_segmentCount == segments.Length)
+        {
+            Array.Resize(ref segments, segments.Length << 1);
+            _segments = segments;
+        }
+        var newSegCap = FirstSegmentCap << _segmentCount;
+        segments[_segmentCount++] = new T[newSegCap];
+        _capacity += newSegCap;
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void GrowCapacity(uint capacity)
+    {
+        if (_segmentCount == 0)
+        {
+            Init(capacity);
+            return;
+        }
+        while ((uint)_capacity < capacity)
+            DoubleCapacity();
+    }
+
+    /// <inheritdoc/>
+    public void Clear(int usedCount)
+    {
+        if (_segments == null || usedCount <= 0)
+            return;
+        var remaining = usedCount;
+        for (var s = 0; s < _segmentCount && remaining > 0; ++s)
+        {
+            var seg = _segments[s];
+            var toClear = remaining < seg.Length ? remaining : seg.Length;
+            Array.Clear(seg, 0, toClear);
+            remaining -= toClear;
+        }
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index)
+    {
+        Debug.Assert((uint)index < (uint)_capacity, $"Grr index {index} out of range [0, {_capacity})");
+        // Biased index maps segment S to [16 << S, 16 << (S + 1)):
+        // seg = Log2(biased) - 4 and inside = biased ^ (1 << msb) execute in parallel with zero branches.
+        var biased = (uint)index + FirstSegmentCap;
+#if NET7_0_OR_GREATER
+        var msb = 31 - BitOperations.LeadingZeroCount(biased);
+#else
+        var msb = BitOps.Log2(biased);
+#endif
+        var segmentIndex = msb - FirstSegmentShift;
+        var insideIndex = (int)(biased ^ (1u << msb));
+#if SUPPORTS_UNSAFE
+        var segment = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_segments), segmentIndex);
+        return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(segment), insideIndex);
+#else
+        return ref _segments[segmentIndex][insideIndex];
+#endif
+    }
+
+    /// <summary>Returns a struct enumerator over all allocated slots.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public GrrEnumerator<T> GetEnumerator() => new GrrEnumerator<T>(_segments, _segmentCount);
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+/// <summary>Struct enumerator over allocated slots of <see cref="Grr{T}"/>.</summary>
+public struct GrrEnumerator<T> : IEnumerator<T>, IEnumerator
+{
+    private readonly T[][] _segments;
+    private readonly int _segmentCount;
+    private int _segIdx;
+    private T[] _curSeg;
+    private int _inIdx;
+
+    internal GrrEnumerator(T[][] segments, int segmentCount)
+    {
+        _segments = segments;
+        _segmentCount = segmentCount;
+        _segIdx = 0;
+        _curSeg = segmentCount > 0 ? segments[0] : null;
+        _inIdx = -1;
+    }
+
+    /// <inheritdoc/>
+    public T Current => _curSeg.GetSurePresentRef(_inIdx);
+    object IEnumerator.Current => Current;
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public bool MoveNext()
+    {
+        if (_curSeg == null)
+            return false;
+        if (++_inIdx < _curSeg.Length)
+            return true;
+        if (++_segIdx >= _segmentCount)
+        {
+            _curSeg = null;
+            return false;
+        }
+        _curSeg = _segments[_segIdx];
+        _inIdx = 0;
+        return true;
+    }
+
+    /// <inheritdoc/>
+    public void Reset()
+    {
+        _segIdx = 0;
+        _curSeg = _segmentCount > 0 ? _segments[0] : null;
+        _inIdx = -1;
+    }
+
+    /// <inheritdoc/>
+    public void Dispose() { }
+}
+
+/// <summary>Hybrid growable list with inline <typeparamref name="TStack"/> storage and stable-ref <see cref="Grr{T}"/> heap overflow.</summary>
+public struct SmallGrr<T, TStack> : IIndexed<T>, IEnumerable<T>
+    where TStack : struct, IStack<T, TStack>
+{
+    /// <summary>Number of used items.</summary>
+    public int Count { get => _count; set => _count = value; }
+    private int _count;
+
+#pragma warning disable CS0649
+    /// <summary>Inline stack buffer.</summary>
+    public TStack Stack;
+#pragma warning restore CS0649
+
+    /// <summary>Stable-ref heap overflow segments.</summary>
+    public Grr<T> Rest;
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    public ref T this[int index]
+    {
+        [MethodImpl((MethodImplOptions)256)]
+        get => ref (uint)index < (uint)_count ? ref GetSurePresentRef(index) : ref SmallList.ThrowIndexOutOfBounds<T>(index, _count);
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetSurePresentRef(int index)
+    {
+        Debug.Assert((uint)index < (uint)_count);
+        var stackCap = Stack.Capacity;
+        if (index < stackCap)
+            return ref Stack.GetSurePresentRef(index);
+        return ref Rest.GetSurePresentRef(index - stackCap);
+    }
+
+    /// <summary>Appends a default item and returns a ref to it.</summary>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T AddDefaultAndGetRef()
+    {
+        var index = _count++;
+        var stackCap = Stack.Capacity;
+        if (index < stackCap)
+            return ref Stack.GetSurePresentRef(index);
+        var restIndex = index - stackCap;
+        if (restIndex >= Rest.Capacity)
+            Rest.DoubleCapacity();
+        return ref Rest.GetSurePresentRef(restIndex);
+    }
+
+    /// <summary>Appends an item and returns its index.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public int Add(in T item)
+    {
+        AddDefaultAndGetRef() = item;
+        return _count - 1;
+    }
+
+    /// <summary>Ensures capacity for at least <paramref name="count"/> items.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void EnsureCapacity(int count)
+    {
+        var stackCap = Stack.Capacity;
+        if (count > stackCap)
+            Rest.GrowCapacity((uint)(count - stackCap));
+    }
+
+    /// <summary>Pre-sizes <see cref="Count"/> and backing storage.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void InitCount(int count)
+    {
+        Debug.Assert(count >= 0 && _count == 0);
+        EnsureCapacity(count);
+        _count = count;
+    }
+
+    /// <summary>Finds item index or returns -1.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public int TryGetIndex<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T>
+    {
+        for (var i = 0; i < _count; ++i)
+            if (eq.Equals(item, GetSurePresentRef(i)))
+                return i;
+        return -1;
+    }
+
+    /// <summary>Returns existing index or appends and returns the new index.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public int GetIndexOrAdd<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T>
+    {
+        var i = TryGetIndex(in item, eq);
+        return i != -1 ? i : Add(in item);
+    }
+
+    /// <summary>Clears used items while keeping segments allocated for reuse.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Clear()
+    {
+        Stack = default;
+        var restCount = _count - Stack.Capacity;
+        if (restCount > 0)
+            Rest.Clear(restCount);
+        _count = 0;
+    }
+
+    /// <summary>Returns a ref to the last item.</summary>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref T GetLastSurePresentItem()
+    {
+        Debug.Assert(_count != 0);
+        return ref GetSurePresentRef(_count - 1);
+    }
+
+    /// <summary>Removes the last item.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public void RemoveLastSurePresent()
+    {
+        Debug.Assert(_count != 0);
+        GetSurePresentRef(_count - 1) = default;
+        --_count;
+    }
+
+    /// <summary>Returns a struct enumerator over used items.</summary>
+    public SmallGrrEnumerator<T, TStack> GetEnumerator() => new SmallGrrEnumerator<T, TStack>(this);
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+/// <summary>Struct enumerator over used items of <see cref="SmallGrr{T,TStack}"/>.</summary>
+public struct SmallGrrEnumerator<T, TStack> : IEnumerator<T>, IEnumerator
+    where TStack : struct, IStack<T, TStack>
+{
+    private SmallGrr<T, TStack> _list;
+    private int _index;
+
+    internal SmallGrrEnumerator(SmallGrr<T, TStack> list)
+    {
+        _list = list;
+        _index = -1;
+    }
+
+    /// <inheritdoc/>
+    public T Current => _list.GetSurePresentRef(_index);
+    object IEnumerator.Current => Current;
+    /// <inheritdoc/>
+    public bool MoveNext() => ++_index < _list.Count;
+    /// <inheritdoc/>
+    public void Reset() => _index = -1;
+    /// <inheritdoc/>
+    public void Dispose() { }
+}
+
+#endregion
+
+#region ImList, ImZipper
 
 /// <summary>Immutable list - simplest linked list with the Head and the Tail.</summary>
 public sealed class ImList<T>
@@ -1995,11 +4536,21 @@ public static class ImZipper
     }
 }
 
+#endregion
+
+#region ImHashMap, PartitionedHashMap
+
 /// Given the old value should and the new value should return result updated value.
 public delegate V Update<V>(V oldValue, V newValue);
 
 /// Update handler including the key
 public delegate V Update<K, V>(K key, V oldValue, V newValue);
+
+/// Update handler including the key and mutable ref result
+public delegate V Update<K, V, R>(K key, V oldValue, V newValue, ref R result);
+
+/// <summary>Used by `ForEach` to process each item in the map with ref state.</summary>
+public delegate void ItemRefStateAction<T, S>(T item, int index, ref S state);
 
 /// <summary>Entry containing the Value in addition to the Hash</summary>
 public abstract class ImHashMapEntry<K, V> : ImHashMap<K, V>.Entry
@@ -2013,6 +4564,8 @@ public abstract class ImHashMapEntry<K, V> : ImHashMap<K, V>.Entry
     /// <summary>Constructs the entry with the value</summary>
     protected ImHashMapEntry(int hash, V value) : base(hash) => Value = value;
 
+    internal abstract ImHashMapEntry<K, V> CreateWithValue(V value);
+
 #if !DEBUG
     /// <inheritdoc />
     public override string ToString() => "{K:" + Hash + ",V:" + Value + "}";
@@ -2024,6 +4577,12 @@ public abstract class ImHashMapEntry<K, V> : ImHashMap<K, V>.Entry
     internal override int ForEach<S>(S state, int startIndex, Action<ImHashMapEntry<K, V>, int, S> handler)
     {
         handler(this, startIndex, state);
+        return startIndex + 1;
+    }
+
+    internal override int ForEach<S>(ref S state, int startIndex, ItemRefStateAction<ImHashMapEntry<K, V>, S> handler)
+    {
+        handler(this, startIndex, ref state);
         return startIndex + 1;
     }
 
@@ -2045,29 +4604,7 @@ public sealed class VEntry<V> : ImHashMapEntry<int, V>
     internal override StringBuilder ToMermaidNodeItem(StringBuilder s) =>
         s.Append('`').Append(Hash).Append("`,`").Append(Value).Append('`');
 
-    internal override ImHashMapEntry<int, V> GetOrNullWithTheSameHash(int key) => this;
-    internal override ImHashMapEntry<int, V> GetOrNullWithTheSameHashByReferenceEquals(int key) => this;
-    internal override V GetValueOrDefaultWithTheSameHashByReferenceEquals(int key) => Value;
-    internal override Entry AddOrUpdateWithTheSameHash(ImHashMapEntry<int, V> newEntry) => newEntry;
-    internal override Entry AddOrUpdateWithTheSameHashByReferenceEquals(ImHashMapEntry<int, V> newEntry) => newEntry;
-    internal override Entry AddOrUpdateWithTheSameHash(ImHashMapEntry<int, V> newEntry, Update<int, V> update) =>
-        ImHashMap.Entry(Hash, update(Hash, Value, newEntry.Value));
-    internal override Entry AddOrUpdateWithTheSameHashByReferenceEquals(ImHashMapEntry<int, V> newEntry, Update<int, V> update) =>
-        ImHashMap.Entry(Hash, update(Hash, Value, newEntry.Value));
-    internal override ImHashMap<int, V> GetMapOrReplaceWithEntry(ImHashMap<int, V> oldMap, ImHashMapEntry<int, V> newEntry) =>
-        this == newEntry ? this : oldMap.ReplaceEntry(this, newEntry);
-    internal override ImHashMap<int, V> AddOrKeepWithTheSameHash(ImHashMap<int, V> oldMap, ImHashMapEntry<int, V> newEntry) =>
-        this == newEntry ? this : oldMap;
-    internal override Entry UpdatedOrNullWithTheSameHash(ImHashMapEntry<int, V> newEntry) => newEntry;
-    internal override Entry UpdatedOrNullWithTheSameHash(int key, V value, Update<int, V> update) =>
-        ImHashMap.Entry(Hash, update(Hash, Value, value));
-    internal override Entry RemovedOrNullWithTheSameHash(int key) => this;
-    /// <inheritdoc/>
-    public override Entry AppendOrUpdateInPlaceOrKeep<S>(S state, ImHashMapEntry<int, V> newEntry, UpdaterInPlaceOrKeeper<S> updateOrKeep) =>
-        updateOrKeep(state, this, newEntry) != this ? newEntry : this;
-    /// <inheritdoc/>
-    public override Entry AppendOrUpdateInPlaceOrKeepByReferenceEquals<S>(S state, ImHashMapEntry<int, V> newEntry, UpdaterInPlaceOrKeeper<S> updateOrKeep) =>
-        updateOrKeep(state, this, newEntry) != this ? newEntry : this;
+    internal override ImHashMapEntry<int, V> CreateWithValue(V value) => new VEntry<V>(Hash, value);
 }
 
 /// <summary>Entry containing the Key and Value in addition to the Hash</summary>
@@ -2090,106 +4627,7 @@ public sealed class KVEntry<K, V> : ImHashMapEntry<K, V>
     internal override StringBuilder ToMermaidNodeItem(StringBuilder s) =>
         s.Append('`').Append(Hash).Append("`,`").Append(_key).Append("`,`").Append(Value).Append('`');
 
-    internal override ImHashMapEntry<K, V> GetOrNullWithTheSameHash(K key) =>
-        _key.Equals(key) ? this : null;
-
-    internal override ImHashMapEntry<K, V> GetOrNullWithTheSameHashByReferenceEquals(K key) =>
-        ReferenceEquals(_key, key) ? this : null;
-
-    internal override V GetValueOrDefaultWithTheSameHashByReferenceEquals(K key) =>
-        ReferenceEquals(_key, key) ? Value : default;
-
-    internal override Entry AddOrUpdateWithTheSameHash(ImHashMapEntry<K, V> newEntry)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        return _key.Equals(e._key) ? e : new HashConflictingEntry(Hash, this, e);
-    }
-
-    internal override Entry AddOrUpdateWithTheSameHashByReferenceEquals(ImHashMapEntry<K, V> newEntry)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        return ReferenceEquals(e._key, _key) ? e : new HashConflictingEntry(Hash, this, e);
-    }
-
-    internal override Entry AddOrUpdateWithTheSameHash(ImHashMapEntry<K, V> newEntry, Update<K, V> update)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        var key = _key;
-        return key.Equals(e._key) ? ImHashMap.Entry(Hash, key, update(key, Value, e.Value)) : new HashConflictingEntry(Hash, this, e);
-    }
-
-    internal override Entry AddOrUpdateWithTheSameHashByReferenceEquals(ImHashMapEntry<K, V> newEntry, Update<K, V> update)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        var key = _key;
-        return ReferenceEquals(key, e._key) ? ImHashMap.Entry(Hash, key, update(key, Value, e.Value)) : new HashConflictingEntry(Hash, this, e);
-    }
-
-    internal override ImHashMap<K, V> GetMapOrReplaceWithEntry(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        return this == e ? e : oldMap.ReplaceEntry(this, _key.Equals(e._key) ? e : new HashConflictingEntry(Hash, this, e));
-    }
-
-    internal override ImHashMap<K, V> GetMapOrReplaceWithEntryByReferenceEquals(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        return this == e ? e : oldMap.ReplaceEntry(this, ReferenceEquals(_key, e._key) ? e : new HashConflictingEntry(Hash, this, e));
-    }
-
-    internal override ImHashMap<K, V> GetEntryOrReplacedMapWithTheSameHash(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        return this == e ? e : _key.Equals(e._key) ? this : oldMap.ReplaceEntry(this, new HashConflictingEntry(Hash, this, e));
-    }
-
-    internal override ImHashMap<K, V> GetEntryOrReplacedMapWithTheSameHashByReferenceEquals(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        return this == e ? e : ReferenceEquals(_key, e._key) ? this : oldMap.ReplaceEntry(this, new HashConflictingEntry(Hash, this, e));
-    }
-
-    internal override ImHashMap<K, V> AddOrKeepWithTheSameHash(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        return this == e ? e : _key.Equals(e._key) ? oldMap : oldMap.ReplaceEntry(this, new HashConflictingEntry(Hash, this, e));
-    }
-
-    internal override ImHashMap<K, V> AddOrKeepWithTheSameHashByReferenceEquals(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        return this == e ? e : ReferenceEquals(_key, e._key) ? oldMap : oldMap.ReplaceEntry(this, new HashConflictingEntry(Hash, this, e));
-    }
-
-    internal override Entry UpdatedOrNullWithTheSameHash(ImHashMapEntry<K, V> newEntry)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        return _key.Equals(e._key) ? e : null;
-    }
-
-    internal override Entry UpdatedOrNullWithTheSameHash(K key, V value, Update<K, V> update)
-    {
-        if (!_key.Equals(key))
-            return null;
-        value = update(key, Value, value);
-        return ReferenceEquals(Value, value) ? null : ImHashMap.Entry(Hash, key, value);
-    }
-
-    internal override Entry RemovedOrNullWithTheSameHash(K key) => _key.Equals(key) ? this : null;
-
-    /// <inheritdoc/>
-    public override Entry AppendOrUpdateInPlaceOrKeep<S>(S state, ImHashMapEntry<K, V> newEntry, UpdaterInPlaceOrKeeper<S> updateOrKeep)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        return !_key.Equals(e._key) ? new HashConflictingEntry(Hash, this, e) : updateOrKeep(state, this, e) != this ? e : this;
-    }
-
-    /// <inheritdoc/>
-    public override Entry AppendOrUpdateInPlaceOrKeepByReferenceEquals<S>(S state, ImHashMapEntry<K, V> newEntry, UpdaterInPlaceOrKeeper<S> updateOrKeep)
-    {
-        var e = (KVEntry<K, V>)newEntry;
-        return !ReferenceEquals(_key, e._key) ? new HashConflictingEntry(Hash, this, e) : updateOrKeep(state, this, e) != this ? e : this;
-    }
+    internal override ImHashMapEntry<K, V> CreateWithValue(V value) => new KVEntry<K, V>(Hash, _key, value);
 }
 
 /// <summary>The base and the holder class for the map tree leafs and branches, also defines the Empty tree.
@@ -2257,14 +4695,6 @@ public class ImHashMap<K, V>
     /// <summary>Removes the certainly present old entry and returns the new map without it.</summary>
     internal virtual ImHashMap<K, V> RemoveEntry(Entry entry) => Empty;
 
-    /// this will have a different implementation for KVEntry and HashConflictingEntry, for the VEntry returning `this` is correct as for the map
-    internal virtual ImHashMap<K, V> GetMapOrReplaceWithEntry(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry) => this;
-    internal virtual ImHashMap<K, V> GetMapOrReplaceWithEntryByReferenceEquals(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry) => this;
-    internal virtual ImHashMap<K, V> GetEntryOrReplacedMapWithTheSameHash(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry) => this;
-    internal virtual ImHashMap<K, V> GetEntryOrReplacedMapWithTheSameHashByReferenceEquals(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry) => this;
-    internal virtual ImHashMap<K, V> AddOrKeepWithTheSameHash(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry) => this;
-    internal virtual ImHashMap<K, V> AddOrKeepWithTheSameHashByReferenceEquals(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry) => this;
-
     /// <summary>The delegate is supposed to return entry different from the oldEntry to update, and return the oldEntry to keep it.</summary>
     public delegate ImHashMapEntry<K, V> UpdaterInPlaceOrKeeper<S>(S state, ImHashMapEntry<K, V> oldEntry, ImHashMapEntry<K, V> newEntry);
 
@@ -2282,45 +4712,28 @@ public class ImHashMap<K, V>
 
         internal override StringBuilder ToMermaidNodeId(StringBuilder s) => s.Append("E_").Append(Hash);
 
-        /// <summary>Get entry if it has the equal key, assuming the entry has the same hash already.</summary>
-        internal abstract ImHashMapEntry<K, V> GetOrNullWithTheSameHash(K key);
-
-        /// <summary>Get entry if it has the reference equal key, assuming the entry has the same hash already.</summary>
-        internal abstract ImHashMapEntry<K, V> GetOrNullWithTheSameHashByReferenceEquals(K key);
-
-        /// <summary>Get entry if it has the reference equal key, assuming the entry has the same hash already.</summary>
-        internal abstract V GetValueOrDefaultWithTheSameHashByReferenceEquals(K key);
-
-        /// <summary>Always returns updated entry or the updated (hash-conflicting) entry with added `newEntry`.</summary>
-        internal abstract Entry AddOrUpdateWithTheSameHash(ImHashMapEntry<K, V> newEntry);
-
-        /// <summary>Always returns updated entry or the updated (hash-conflicting) entry with added `newEntry`.
-        /// Comparing the key by `ReferenceEquals`</summary>
-        internal abstract Entry AddOrUpdateWithTheSameHashByReferenceEquals(ImHashMapEntry<K, V> newEntry);
-
-        /// <summary>Always returns updated entry with the updated value or the updated (hash-conflicting) entry with added `newEntry`</summary>
-        internal abstract Entry AddOrUpdateWithTheSameHash(ImHashMapEntry<K, V> newEntry, Update<K, V> update);
-
-        /// <summary>Always returns updated entry with the updated value or the updated (hash-conflicting) entry with added `newEntry`.
-        /// Comparing the key by `ReferenceEquals`</summary>
-        internal abstract Entry AddOrUpdateWithTheSameHashByReferenceEquals(ImHashMapEntry<K, V> newEntry, Update<K, V> update);
-
-        /// <summary>Returns either updated entry or `null` if `newEntry.Key` is not found inside</summary>
-        internal abstract Entry UpdatedOrNullWithTheSameHash(ImHashMapEntry<K, V> newEntry);
-
-        /// <summary>Returns either updated entry or `null` if `newEntry.Key` is not found inside</summary>
-        internal abstract Entry UpdatedOrNullWithTheSameHash(K key, V value, Update<K, V> update);
-
-        /// <summary>Returns the `this` entry if the `key` is equals to its key, otherwise null</summary>
-        internal abstract Entry RemovedOrNullWithTheSameHash(K key);
+        /// <summary>Gets value if this entry has a reference-equal key, assuming the same hash.</summary>
+        [MethodImpl((MethodImplOptions)256)]
+        internal V GetValueOrDefaultWithTheSameHashByReferenceEquals(K key) =>
+            ImHashMap.GetValueOrDefaultSameHash(this, key, default(ObjectRefEq<K>));
 
         /// <summary>Updating the newEntry in place via the passed delegate based on the current (old) entry or
         /// adding the newEntry to the hash-conflicting entry, or keeping the old one.</summary>
-        public abstract Entry AppendOrUpdateInPlaceOrKeep<S>(S state, ImHashMapEntry<K, V> newEntry, UpdaterInPlaceOrKeeper<S> updateOrKeep);
+        [MethodImpl((MethodImplOptions)256)]
+        public Entry AppendOrUpdateInPlaceOrKeep<S>(S state, ImHashMapEntry<K, V> newEntry, UpdaterInPlaceOrKeeper<S> updateOrKeep) =>
+            ImHashMap.AppendOrUpdateInPlaceOrKeepSameHash(this, state, newEntry, updateOrKeep, default(DefaultEq<K>));
 
         /// <summary>Updating the newEntry in place via the passed delegate based on the current (old) entry or
         /// adding the newEntry to the hash-conflicting entry, or keeping the old one. The key is compared by the ReferenceEquals.</summary>
-        public abstract Entry AppendOrUpdateInPlaceOrKeepByReferenceEquals<S>(S state, ImHashMapEntry<K, V> newEntry, UpdaterInPlaceOrKeeper<S> updateOrKeep);
+        [MethodImpl((MethodImplOptions)256)]
+        public Entry AppendOrUpdateInPlaceOrKeepByReferenceEquals<S>(S state, ImHashMapEntry<K, V> newEntry, UpdaterInPlaceOrKeeper<S> updateOrKeep) =>
+            ImHashMap.AppendOrUpdateInPlaceOrKeepSameHash(this, state, newEntry, updateOrKeep, default(ObjectRefEq<K>));
+
+        /// <summary>Updating the newEntry in place via the passed delegate using <typeparamref name="TEq"/> equality.</summary>
+        [MethodImpl((MethodImplOptions)256)]
+        public Entry AppendOrUpdateInPlaceOrKeep<S, TEq>(S state, ImHashMapEntry<K, V> newEntry, UpdaterInPlaceOrKeeper<S> updateOrKeep, TEq eq = default)
+            where TEq : struct, IEq<K> =>
+            ImHashMap.AppendOrUpdateInPlaceOrKeepSameHash(this, state, newEntry, updateOrKeep, eq);
 
         internal override Entry GetMinHashEntryOrDefault() => this;
         internal override Entry GetMaxHashEntryOrDefault() => this;
@@ -2348,6 +4761,8 @@ public class ImHashMap<K, V>
         }
 
         internal abstract int ForEach<S>(S state, int startIndex, Action<ImHashMapEntry<K, V>, int, S> handler);
+
+        internal abstract int ForEach<S>(ref S state, int startIndex, ItemRefStateAction<ImHashMapEntry<K, V>, S> handler);
 
         internal abstract ImHashMapEntry<K, V> FindFirstOrDefault<S>(ref S state, ref int i, ConditionWithRefState<K, V, S> condition);
     }
@@ -2381,190 +4796,19 @@ public class ImHashMap<K, V>
 
         public override int Count() => Conflicts.Length;
 
-        internal override ImHashMapEntry<K, V> GetOrNullWithTheSameHash(K key)
-        {
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !cs[i]._key.Equals(key)) --i;
-            return i != -1 ? cs[i] : null;
-        }
-
-        internal override ImHashMapEntry<K, V> GetOrNullWithTheSameHashByReferenceEquals(K key)
-        {
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !ReferenceEquals(cs[i]._key, key)) --i;
-            return i != -1 ? cs[i] : null;
-        }
-
-        internal override V GetValueOrDefaultWithTheSameHashByReferenceEquals(K key)
-        {
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !ReferenceEquals(cs[i]._key, key)) --i;
-            return i != -1 ? cs[i].Value : default;
-        }
-
-        internal override Entry AddOrUpdateWithTheSameHash(ImHashMapEntry<K, V> newEntry) =>
-            AddOrUpdateWithTheSameHash(newEntry, null);
-
-        internal override Entry AddOrUpdateWithTheSameHash(ImHashMapEntry<K, V> newEntry, Update<K, V> update)
-        {
-            var e = (KVEntry<K, V>)newEntry;
-            var key = e._key;
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !cs[i]._key.Equals(key)) --i;
-            if (i == -1)
-                return new HashConflictingEntry(Hash, cs.AppendToNonEmpty(e));
-            if (update != null)
-                e = new KVEntry<K, V>(Hash, key, update(key, cs[i].Value, e.Value));
-            return new HashConflictingEntry(Hash, cs.UpdateNonEmpty(e, i));
-        }
-
-        internal override Entry AddOrUpdateWithTheSameHashByReferenceEquals(ImHashMapEntry<K, V> newEntry) =>
-            AddOrUpdateWithTheSameHashByReferenceEquals(newEntry, null);
-
-        internal override Entry AddOrUpdateWithTheSameHashByReferenceEquals(ImHashMapEntry<K, V> newEntry, Update<K, V> update)
-        {
-            var e = (KVEntry<K, V>)newEntry;
-            var key = e._key;
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !ReferenceEquals(cs[i]._key, key)) --i;
-            if (i == -1)
-                return new HashConflictingEntry(Hash, cs.AppendToNonEmpty(e));
-            if (update != null)
-                e = new KVEntry<K, V>(Hash, key, update(key, cs[i].Value, e.Value));
-            return new HashConflictingEntry(Hash, cs.UpdateNonEmpty(e, i));
-        }
-
-        internal override ImHashMap<K, V> GetMapOrReplaceWithEntry(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry) =>
-            oldMap.ReplaceEntry(this, AddOrUpdateWithTheSameHash(newEntry, null));
-
-        internal override ImHashMap<K, V> GetMapOrReplaceWithEntryByReferenceEquals(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry) =>
-            oldMap.ReplaceEntry(this, AddOrUpdateWithTheSameHashByReferenceEquals(newEntry, null));
-
-        internal override ImHashMap<K, V> GetEntryOrReplacedMapWithTheSameHash(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry)
-        {
-            var e = (KVEntry<K, V>)newEntry;
-            var key = e._key;
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !cs[i]._key.Equals(key)) --i;
-            return i != -1 ? cs[i] : oldMap.ReplaceEntry(this, new HashConflictingEntry(Hash, cs.AppendToNonEmpty(e)));
-        }
-
-        internal override ImHashMap<K, V> GetEntryOrReplacedMapWithTheSameHashByReferenceEquals(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry)
-        {
-            var e = (KVEntry<K, V>)newEntry;
-            var key = e._key;
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !ReferenceEquals(cs[i]._key, key)) --i;
-            return i != -1 ? cs[i] : oldMap.ReplaceEntry(this, new HashConflictingEntry(Hash, cs.AppendToNonEmpty(e)));
-        }
-
-        internal override ImHashMap<K, V> AddOrKeepWithTheSameHash(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry)
-        {
-            var e = (KVEntry<K, V>)newEntry;
-            var key = e._key;
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !cs[i]._key.Equals(key)) --i;
-            return i != -1 ? oldMap : oldMap.ReplaceEntry(this, new HashConflictingEntry(Hash, cs.AppendToNonEmpty(e)));
-        }
-
-        internal override ImHashMap<K, V> AddOrKeepWithTheSameHashByReferenceEquals(ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry)
-        {
-            var e = (KVEntry<K, V>)newEntry;
-            var key = e._key;
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !ReferenceEquals(cs[i]._key, key)) --i;
-            return i != -1 ? oldMap : oldMap.ReplaceEntry(this, new HashConflictingEntry(Hash, cs.AppendToNonEmpty(e)));
-        }
-
-        internal override Entry UpdatedOrNullWithTheSameHash(ImHashMapEntry<K, V> newEntry)
-        {
-            var e = (KVEntry<K, V>)newEntry;
-            var key = e._key;
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !cs[i]._key.Equals(key)) --i;
-            return i == -1 ? null : new HashConflictingEntry(Hash, cs.UpdateNonEmpty(e, i));
-        }
-
-        internal override Entry UpdatedOrNullWithTheSameHash(K key, V value, Update<K, V> update)
-        {
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !cs[i]._key.Equals(key)) --i;
-            if (i == -1)
-                return null;
-            if (update != null)
-            {
-                var oldValue = cs[i].Value;
-                value = update(key, oldValue, value);
-                if (ReferenceEquals(oldValue, value))
-                    return null;
-            }
-            return new HashConflictingEntry(Hash, cs.UpdateNonEmpty(new KVEntry<K, V>(Hash, key, value), i));
-        }
-
-        internal override Entry RemovedOrNullWithTheSameHash(K key)
-        {
-            var cs = Conflicts;
-            var n = cs.Length;
-            var i = n - 1;
-            while (i != -1 && !cs[i]._key.Equals(key)) --i;
-            if (i == -1)
-                return null;
-            if (n == 2)
-                return i == 0 ? cs[1] : cs[0];
-            var newConflicts = new KVEntry<K, V>[n -= 1]; // the new n is less by one
-            if (i > 0) // copy the 1st part
-                Array.Copy(cs, 0, newConflicts, 0, i);
-            if (i < n) // copy the 2nd part
-                Array.Copy(cs, i + 1, newConflicts, i, n - i);
-            return new HashConflictingEntry(Hash, newConflicts);
-        }
-
-        /// <inheritdoc/>
-        public override Entry AppendOrUpdateInPlaceOrKeep<S>(S state, ImHashMapEntry<K, V> newEntry, UpdaterInPlaceOrKeeper<S> updateOrKeep)
-        {
-            var e = (KVEntry<K, V>)newEntry;
-            var key = e._key;
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !key.Equals(cs[i]._key)) --i;
-            return i == -1
-                ? new HashConflictingEntry(Hash, cs.AppendToNonEmpty(e))
-                : updateOrKeep(state, cs[i], e) != cs[i]
-                ? new HashConflictingEntry(Hash, cs.UpdateNonEmpty(e, i))
-                : this;
-        }
-
-        /// <inheritdoc/>
-        public override Entry AppendOrUpdateInPlaceOrKeepByReferenceEquals<S>(S state, ImHashMapEntry<K, V> newEntry, UpdaterInPlaceOrKeeper<S> updateOrKeep)
-        {
-            var e = (KVEntry<K, V>)newEntry;
-            var key = e._key;
-            var cs = Conflicts;
-            var i = cs.Length - 1;
-            while (i != -1 && !ReferenceEquals(key, cs[i]._key)) --i;
-            return i == -1
-                ? new HashConflictingEntry(Hash, cs.AppendToNonEmpty(e))
-                : updateOrKeep(state, cs[i], e) != cs[i]
-                ? new HashConflictingEntry(Hash, cs.UpdateNonEmpty(e, i))
-                : this;
-        }
-
         internal override int ForEach<S>(S state, int startIndex, Action<ImHashMapEntry<K, V>, int, S> handler)
         {
             var i = startIndex;
             foreach (var e in Conflicts)
                 handler(e, i++, state);
+            return i;
+        }
+
+        internal override int ForEach<S>(ref S state, int startIndex, ItemRefStateAction<ImHashMapEntry<K, V>, S> handler)
+        {
+            var i = startIndex;
+            foreach (var e in Conflicts)
+                handler(e, i++, ref state);
             return i;
         }
 
@@ -2802,15 +5046,38 @@ public class ImHashMap<K, V>
         internal override Entry GetMinHashEntryOrDefault() => Entry0;
         internal override Entry GetMaxHashEntryOrDefault() => Entry4;
 
-        internal override Entry GetEntryOrNull(int hash) =>
-            hash == Entry0.Hash ? Entry0 : hash == Entry1.Hash ? Entry1 : hash == Entry2.Hash ? Entry2 : hash == Entry3.Hash ? Entry3 : hash == Entry4.Hash ? Entry4 : null;
+        internal override Entry GetEntryOrNull(int hash)
+        {
+            var e = Entry2;
+            var h = e.Hash;
+            if (hash < h)
+                return hash == Entry0.Hash ? Entry0 : hash == Entry1.Hash ? Entry1 : null;
+            if (hash > h)
+                return hash == Entry3.Hash ? Entry3 : hash == Entry4.Hash ? Entry4 : null;
+            return e;
+        }
 
-        internal override Entry GetSurePresentEntry(int hash) =>
-            hash == Entry0.Hash ? Entry0 : hash == Entry1.Hash ? Entry1 : hash == Entry2.Hash ? Entry2 : hash == Entry3.Hash ? Entry3 : Entry4;
+        internal override Entry GetSurePresentEntry(int hash)
+        {
+            var e = Entry2;
+            var h = e.Hash;
+            if (hash < h)
+                return hash == Entry0.Hash ? Entry0 : Entry1;
+            if (hash > h)
+                return hash == Entry3.Hash ? Entry3 : Entry4;
+            return e;
+        }
 
-        internal override ImHashMap<K, V> AddOrGetEntry(int hash, Entry entry) =>
-            hash == Entry0.Hash ? Entry0 : hash == Entry1.Hash ? Entry1 : hash == Entry2.Hash ? Entry2 : hash == Entry3.Hash ? Entry3 :
-            hash == Entry4.Hash ? Entry4 : new Leaf5Plus(entry, this);
+        internal override ImHashMap<K, V> AddOrGetEntry(int hash, Entry entry)
+        {
+            var e = Entry2;
+            var h = e.Hash;
+            if (hash < h)
+                return hash == Entry0.Hash ? Entry0 : hash == Entry1.Hash ? Entry1 : (ImHashMap<K, V>)new Leaf5Plus(entry, this);
+            if (hash > h)
+                return hash == Entry3.Hash ? Entry3 : hash == Entry4.Hash ? Entry4 : (ImHashMap<K, V>)new Leaf5Plus(entry, this);
+            return e;
+        }
 
         internal override ImHashMap<K, V> AddSureNotPresentEntry(Entry entry) => new Leaf5Plus(entry, this);
 
@@ -2855,33 +5122,14 @@ public class ImHashMap<K, V>
         internal override Entry GetMinHashEntryOrDefault() => Plus.Hash < L.Entry0.Hash ? Plus : L.Entry0;
         internal override Entry GetMaxHashEntryOrDefault() => Plus.Hash > L.Entry4.Hash ? Plus : L.Entry4;
 
-        internal override Entry GetEntryOrNull(int hash)
-        {
-            if (hash == Plus.Hash)
-                return Plus;
-            var l = L;
-            return hash == l.Entry0.Hash ? l.Entry0 : hash == l.Entry1.Hash ? l.Entry1 : hash == l.Entry2.Hash ? l.Entry2 : hash == l.Entry3.Hash ? l.Entry3
-                 : hash == l.Entry4.Hash ? l.Entry4 : null;
-        }
+        internal override Entry GetEntryOrNull(int hash) =>
+            hash == Plus.Hash ? Plus : L.GetEntryOrNull(hash);
 
-        internal override Entry GetSurePresentEntry(int hash)
-        {
-            if (hash == Plus.Hash)
-                return Plus;
-            var l = L;
-            return hash == l.Entry0.Hash ? l.Entry0 : hash == l.Entry1.Hash ? l.Entry1 : hash == l.Entry2.Hash ? l.Entry2 : hash == l.Entry3.Hash ? l.Entry3 : l.Entry4;
-        }
+        internal override Entry GetSurePresentEntry(int hash) =>
+            hash == Plus.Hash ? Plus : L.GetSurePresentEntry(hash);
 
-        internal override ImHashMap<K, V> AddOrGetEntry(int hash, Entry entry)
-        {
-            var p = Plus;
-            var ph = p.Hash;
-            if (ph == hash)
-                return p;
-            var l = L;
-            return hash == l.Entry0.Hash ? l.Entry0 : hash == l.Entry1.Hash ? l.Entry1 : hash == l.Entry2.Hash ? l.Entry2 : hash == l.Entry3.Hash ? l.Entry3
-                 : hash == l.Entry4.Hash ? l.Entry4 : new Leaf5PlusPlus(entry, this);
-        }
+        internal override ImHashMap<K, V> AddOrGetEntry(int hash, Entry entry) =>
+            hash == Plus.Hash ? Plus : L.GetEntryOrNull(hash) ?? (ImHashMap<K, V>)new Leaf5PlusPlus(entry, this);
 
         internal override ImHashMap<K, V> AddSureNotPresentEntry(Entry entry) => new Leaf5PlusPlus(entry, this);
 
@@ -2954,26 +5202,11 @@ public class ImHashMap<K, V>
             return p.Hash > pp.Hash ? (p.Hash > e4.Hash ? p : e4) : (pp.Hash > e4.Hash ? pp : e4);
         }
 
-        internal override Entry GetEntryOrNull(int hash)
-        {
-            if (hash == Plus.Hash)
-                return Plus;
-            if (hash == L.Plus.Hash)
-                return L.Plus;
-            var l = L.L;
-            return hash == l.Entry0.Hash ? l.Entry0 : hash == l.Entry1.Hash ? l.Entry1 : hash == l.Entry2.Hash ? l.Entry2 : hash == l.Entry3.Hash ? l.Entry3
-                 : hash == l.Entry4.Hash ? l.Entry4 : null;
-        }
+        internal override Entry GetEntryOrNull(int hash) =>
+            hash == Plus.Hash ? Plus : hash == L.Plus.Hash ? L.Plus : L.L.GetEntryOrNull(hash);
 
-        internal override Entry GetSurePresentEntry(int hash)
-        {
-            if (hash == Plus.Hash)
-                return Plus;
-            if (hash == L.Plus.Hash)
-                return L.Plus;
-            var l = L.L;
-            return hash == l.Entry0.Hash ? l.Entry0 : hash == l.Entry1.Hash ? l.Entry1 : hash == l.Entry2.Hash ? l.Entry2 : hash == l.Entry3.Hash ? l.Entry3 : l.Entry4;
-        }
+        internal override Entry GetSurePresentEntry(int hash) =>
+            hash == Plus.Hash ? Plus : hash == L.Plus.Hash ? L.Plus : L.L.GetSurePresentEntry(hash);
 
         internal override ImHashMap<K, V> AddOrGetEntry(int hash, Entry entry)
         {
@@ -3275,11 +5508,19 @@ public class ImHashMap<K, V>
         internal override Entry GetMinHashEntryOrDefault() => L.GetMinHashEntryOrDefault();
         internal override Entry GetMaxHashEntryOrDefault() => R.GetMaxHashEntryOrDefault();
 
-        internal override Entry GetEntryOrNull(int hash) =>
-            hash > E.Hash ? R.GetEntryOrNull(hash) : hash < E.Hash ? L.GetEntryOrNull(hash) : E;
+        internal override Entry GetEntryOrNull(int hash)
+        {
+            var e = E;
+            var h = e.Hash;
+            return hash > h ? R.GetEntryOrNull(hash) : hash < h ? L.GetEntryOrNull(hash) : e;
+        }
 
-        internal override Entry GetSurePresentEntry(int hash) =>
-            hash > E.Hash ? R.GetSurePresentEntry(hash) : hash < E.Hash ? L.GetSurePresentEntry(hash) : E;
+        internal override Entry GetSurePresentEntry(int hash)
+        {
+            var e = E;
+            var h = e.Hash;
+            return hash > h ? R.GetSurePresentEntry(hash) : hash < h ? L.GetSurePresentEntry(hash) : e;
+        }
 
         internal override ImHashMap<K, V> ReplaceEntry(Entry oldEntry, Entry newEntry) =>
             oldEntry.Hash > E.Hash ? new Branch2(L, E, R.ReplaceEntry(oldEntry, newEntry))
@@ -3346,11 +5587,21 @@ public class ImHashMap<K, V>
         internal override Entry GetMinHashEntryOrDefault() => L.GetMinHashEntryOrDefault();
         internal override Entry GetMaxHashEntryOrDefault() => B.R.GetMaxHashEntryOrDefault();
 
-        internal override Entry GetEntryOrNull(int hash) =>
-            hash > B.E.Hash ? B.R.GetEntryOrNull(hash) : hash < B.E.Hash ? L.GetEntryOrNull(hash) : B.E;
+        internal override Entry GetEntryOrNull(int hash)
+        {
+            var b = B;
+            var e = b.E;
+            var h = e.Hash;
+            return hash > h ? b.R.GetEntryOrNull(hash) : hash < h ? L.GetEntryOrNull(hash) : e;
+        }
 
-        internal override Entry GetSurePresentEntry(int hash) =>
-            hash > B.E.Hash ? B.R.GetSurePresentEntry(hash) : hash < B.E.Hash ? L.GetSurePresentEntry(hash) : B.E;
+        internal override Entry GetSurePresentEntry(int hash)
+        {
+            var b = B;
+            var e = b.E;
+            var h = e.Hash;
+            return hash > h ? b.R.GetSurePresentEntry(hash) : hash < h ? L.GetSurePresentEntry(hash) : e;
+        }
 
         internal override ImHashMap<K, V> ReplaceEntry(Entry oldEntry, Entry newEntry) =>
             oldEntry.Hash > B.E.Hash ? new Branch2(L, B.E, B.R.ReplaceEntry(oldEntry, newEntry))
@@ -3420,11 +5671,21 @@ public class ImHashMap<K, V>
         internal override Entry GetMinHashEntryOrDefault() => B.L.GetMinHashEntryOrDefault();
         internal override Entry GetMaxHashEntryOrDefault() => R.GetMaxHashEntryOrDefault();
 
-        internal override Entry GetEntryOrNull(int hash) =>
-            hash > B.E.Hash ? R.GetEntryOrNull(hash) : hash < B.E.Hash ? B.L.GetEntryOrNull(hash) : B.E;
+        internal override Entry GetEntryOrNull(int hash)
+        {
+            var b = B;
+            var e = b.E;
+            var h = e.Hash;
+            return hash > h ? R.GetEntryOrNull(hash) : hash < h ? b.L.GetEntryOrNull(hash) : e;
+        }
 
-        internal override Entry GetSurePresentEntry(int hash) =>
-            hash > B.E.Hash ? R.GetSurePresentEntry(hash) : hash < B.E.Hash ? B.L.GetSurePresentEntry(hash) : B.E;
+        internal override Entry GetSurePresentEntry(int hash)
+        {
+            var b = B;
+            var e = b.E;
+            var h = e.Hash;
+            return hash > h ? R.GetSurePresentEntry(hash) : hash < h ? b.L.GetSurePresentEntry(hash) : e;
+        }
 
         internal override ImHashMap<K, V> ReplaceEntry(Entry oldEntry, Entry newEntry) =>
             oldEntry.Hash > B.E.Hash ? new Branch2(B.L, B.E, R.ReplaceEntry(oldEntry, newEntry))
@@ -3518,18 +5779,18 @@ public class ImHashMap<K, V>
 
         internal override Entry GetEntryOrNull(int hash)
         {
-            if (Plus.Hash == hash)
-                return Plus;
-            var mh = B.MidEntry.Hash;
-            return hash > mh ? B.Right.GetEntryOrNull(hash) : hash < mh ? B.Left.GetEntryOrNull(hash) : B.MidEntry;
+            var p = Plus;
+            if (p.Hash == hash)
+                return p;
+            return B.GetEntryOrNull(hash);
         }
 
         internal override Entry GetSurePresentEntry(int hash)
         {
-            if (Plus.Hash == hash)
-                return Plus;
-            var mh = B.MidEntry.Hash;
-            return hash > mh ? B.Right.GetSurePresentEntry(hash) : hash < mh ? B.Left.GetSurePresentEntry(hash) : B.MidEntry;
+            var p = Plus;
+            if (p.Hash == hash)
+                return p;
+            return B.GetSurePresentEntry(hash);
         }
 
         internal ImHashMap<K, V> ToSplitBranch2(out Entry newMid, out ImHashMap<K, V> newRight)
@@ -3896,15 +6157,27 @@ public class ImHashMap<K, V>
 
         public override int Count() => L.Count() + E0.Count() + M.Count() + E1.Count() + R.Count();
 
-        internal override Entry GetEntryOrNull(int hash) =>
-            hash > E1.Hash ? R.GetEntryOrNull(hash) :
-            hash < E0.Hash ? L.GetEntryOrNull(hash) :
-            hash == E0.Hash ? E0 : hash == E1.Hash ? E1 : M.GetEntryOrNull(hash);
+        internal override Entry GetEntryOrNull(int hash)
+        {
+            var e1 = E1;
+            var h1 = e1.Hash;
+            if (hash > h1)
+                return R.GetEntryOrNull(hash);
+            var e0 = E0;
+            var h0 = e0.Hash;
+            return hash < h0 ? L.GetEntryOrNull(hash) : hash == h0 ? e0 : hash == h1 ? e1 : M.GetEntryOrNull(hash);
+        }
 
-        internal override Entry GetSurePresentEntry(int hash) =>
-            hash > E1.Hash ? R.GetSurePresentEntry(hash) :
-            hash < E0.Hash ? L.GetSurePresentEntry(hash) :
-            hash == E0.Hash ? E0 : hash == E1.Hash ? E1 : M.GetSurePresentEntry(hash);
+        internal override Entry GetSurePresentEntry(int hash)
+        {
+            var e1 = E1;
+            var h1 = e1.Hash;
+            if (hash > h1)
+                return R.GetSurePresentEntry(hash);
+            var e0 = E0;
+            var h0 = e0.Hash;
+            return hash < h0 ? L.GetSurePresentEntry(hash) : hash == h0 ? e0 : hash == h1 ? e1 : M.GetSurePresentEntry(hash);
+        }
 
         internal override ImHashMap<K, V> AddOrGetEntry(int hash, Entry entry)
         {
@@ -4067,21 +6340,25 @@ public class ImHashMap<K, V>
         internal override Entry GetEntryOrNull(int hash)
         {
             var b = B;
-            var h1 = b.E1.Hash;
+            var e1 = b.E1;
+            var h1 = e1.Hash;
             if (hash > h1)
-                return B.R.GetEntryOrNull(hash);
-            var h0 = b.E0.Hash;
-            return hash < h0 ? L.GetEntryOrNull(hash) : h0 == hash ? b.E0 : h1 == hash ? b.E1 : b.M.GetEntryOrNull(hash);
+                return b.R.GetEntryOrNull(hash);
+            var e0 = b.E0;
+            var h0 = e0.Hash;
+            return hash < h0 ? L.GetEntryOrNull(hash) : h0 == hash ? e0 : h1 == hash ? e1 : b.M.GetEntryOrNull(hash);
         }
 
         internal override Entry GetSurePresentEntry(int hash)
         {
             var b = B;
-            var h1 = b.E1.Hash;
+            var e1 = b.E1;
+            var h1 = e1.Hash;
             if (hash > h1)
-                return B.R.GetSurePresentEntry(hash);
-            var h0 = b.E0.Hash;
-            return hash < h0 ? L.GetSurePresentEntry(hash) : h0 == hash ? b.E0 : h1 == hash ? b.E1 : b.M.GetSurePresentEntry(hash);
+                return b.R.GetSurePresentEntry(hash);
+            var e0 = b.E0;
+            var h0 = e0.Hash;
+            return hash < h0 ? L.GetSurePresentEntry(hash) : h0 == hash ? e0 : h1 == hash ? e1 : b.M.GetSurePresentEntry(hash);
         }
 
         internal override ImHashMap<K, V> AddOrGetEntry(int hash, Entry entry)
@@ -4159,21 +6436,25 @@ public class ImHashMap<K, V>
         internal override Entry GetEntryOrNull(int hash)
         {
             var b = B;
-            var h1 = b.E1.Hash;
+            var e1 = b.E1;
+            var h1 = e1.Hash;
             if (hash > h1)
-                return B.R.GetEntryOrNull(hash);
-            var h0 = b.E0.Hash;
-            return hash < h0 ? b.L.GetEntryOrNull(hash) : h0 == hash ? b.E0 : h1 == hash ? b.E1 : M.GetEntryOrNull(hash);
+                return b.R.GetEntryOrNull(hash);
+            var e0 = b.E0;
+            var h0 = e0.Hash;
+            return hash < h0 ? b.L.GetEntryOrNull(hash) : h0 == hash ? e0 : h1 == hash ? e1 : M.GetEntryOrNull(hash);
         }
 
         internal override Entry GetSurePresentEntry(int hash)
         {
             var b = B;
-            var h1 = b.E1.Hash;
+            var e1 = b.E1;
+            var h1 = e1.Hash;
             if (hash > h1)
-                return B.R.GetSurePresentEntry(hash);
-            var h0 = b.E0.Hash;
-            return hash < h0 ? b.L.GetSurePresentEntry(hash) : h0 == hash ? b.E0 : h1 == hash ? b.E1 : M.GetSurePresentEntry(hash);
+                return b.R.GetSurePresentEntry(hash);
+            var e0 = b.E0;
+            var h0 = e0.Hash;
+            return hash < h0 ? b.L.GetSurePresentEntry(hash) : h0 == hash ? e0 : h1 == hash ? e1 : M.GetSurePresentEntry(hash);
         }
 
         internal override ImHashMap<K, V> AddOrGetEntry(int hash, Entry entry)
@@ -5820,6 +8101,175 @@ public static class ImHashMap
         return state;
     }
 
+    /// <summary>Depth-first in-order of hash traversal passing <paramref name="state"/> by ref to avoid closure or pooling allocations.</summary>
+    public static void ForEach<K, V, S>(this ImHashMap<K, V> map, ref S state, ItemRefStateAction<ImHashMapEntry<K, V>, S> handler, MapParentStack parents = null)
+    {
+        if (map == ImHashMap<K, V>.Empty)
+            return;
+        if (map is ImHashMapEntry<K, V> singleEntry)
+        {
+            handler(singleEntry, 0, ref state);
+            return;
+        }
+
+        ImHashMap<K, V>.Branch2Plus b21LeftWasEnumerated = null;
+        int count = 0, i = 0;
+        while (true)
+        {
+            if (map is ImHashMap<K, V>.Branch2Base b2)
+            {
+                if (parents == null)
+                    parents = new MapParentStack();
+                parents.Put(map, count++);
+                map = b2.Left;
+                continue;
+            }
+            if (map is ImHashMap<K, V>.Branch3Base b3)
+            {
+                if (parents == null)
+                    parents = new MapParentStack();
+                parents.Put(map, count++);
+                map = b3.Left;
+                continue;
+            }
+            if (b21LeftWasEnumerated != null || map is ImHashMap<K, V>.Branch2Plus)
+            {
+                ImHashMap<K, V>.Leaf5PlusPlus l511 = null;
+                ImHashMap<K, V>.Entry pl = null, mid = null;
+                if (b21LeftWasEnumerated != null)
+                {
+                    i = b21LeftWasEnumerated.B.MidEntry.ForEach(ref state, i, handler);
+                    l511 = (ImHashMap<K, V>.Leaf5PlusPlus)b21LeftWasEnumerated.B.Right;
+                    pl = b21LeftWasEnumerated.Plus;
+                    b21LeftWasEnumerated = null;
+                    map = ImHashMap<K, V>.Empty;
+                }
+                else
+                {
+                    var b21 = (ImHashMap<K, V>.Branch2Plus)map;
+                    if (b21.B.Right is ImHashMap<K, V>.Leaf5PlusPlus)
+                    {
+                        b21LeftWasEnumerated = b21;
+                        map = b21.B.Left;
+                    }
+                    else
+                    {
+                        l511 = (ImHashMap<K, V>.Leaf5PlusPlus)b21.B.Left;
+                        mid = b21.B.MidEntry;
+                        pl = b21.Plus;
+                        map = b21.B.Right;
+                    }
+                }
+                if (l511 != null)
+                {
+                    var l = l511.L.L;
+                    ImHashMap<K, V>.Entry e0 = l.Entry0, e1 = l.Entry1, e2 = l.Entry2, e3 = l.Entry3, e4 = l.Entry4, p_ = l511.Plus, pp = l511.L.Plus;
+                    ImHashMap.InsertInOrder(pp.Hash, ref pp, ref e0, ref e1, ref e2, ref e3, ref e4);
+                    ImHashMap.InsertInOrder(p_.Hash, ref p_, ref e0, ref e1, ref e2, ref e3, ref e4, ref pp);
+                    ImHashMap.InsertInOrder(pl.Hash, ref pl, ref e0, ref e1, ref e2, ref e3, ref e4, ref pp, ref p_);
+                    i = e0.ForEach(ref state, i, handler);
+                    i = e1.ForEach(ref state, i, handler);
+                    i = e2.ForEach(ref state, i, handler);
+                    i = e3.ForEach(ref state, i, handler);
+                    i = e4.ForEach(ref state, i, handler);
+                    i = pp.ForEach(ref state, i, handler);
+                    i = p_.ForEach(ref state, i, handler);
+                    i = pl.ForEach(ref state, i, handler);
+                    if (mid != null)
+                        i = mid.ForEach(ref state, i, handler);
+                }
+            }
+            if (map is ImHashMap<K, V>.Leaf2 l2)
+            {
+                i = l2.Entry0.ForEach(ref state, i, handler);
+                i = l2.Entry1.ForEach(ref state, i, handler);
+            }
+            else if (map is ImHashMap<K, V>.Leaf2Plus l21)
+            {
+                var l = l21.L;
+                ImHashMap<K, V>.Entry e0 = l.Entry0, e1 = l.Entry1, pp = l21.Plus;
+                ImHashMap.InsertInOrder(pp.Hash, ref pp, ref e0, ref e1);
+                i = e0.ForEach(ref state, i, handler);
+                i = e1.ForEach(ref state, i, handler);
+                i = pp.ForEach(ref state, i, handler);
+            }
+            else if (map is ImHashMap<K, V>.Leaf2PlusPlus l211)
+            {
+                var l = l211.L.L;
+                ImHashMap<K, V>.Entry e0 = l.Entry0, e1 = l.Entry1, pp = l211.L.Plus, p_ = l211.Plus;
+                ImHashMap.InsertInOrder(pp.Hash, ref pp, ref e0, ref e1);
+                ImHashMap.InsertInOrder(p_.Hash, ref p_, ref e0, ref e1, ref pp);
+                i = e0.ForEach(ref state, i, handler);
+                i = e1.ForEach(ref state, i, handler);
+                i = pp.ForEach(ref state, i, handler);
+                i = p_.ForEach(ref state, i, handler);
+            }
+            else if (map is ImHashMap<K, V>.Leaf5 l5)
+            {
+                i = l5.Entry0.ForEach(ref state, i, handler);
+                i = l5.Entry1.ForEach(ref state, i, handler);
+                i = l5.Entry2.ForEach(ref state, i, handler);
+                i = l5.Entry3.ForEach(ref state, i, handler);
+                i = l5.Entry4.ForEach(ref state, i, handler);
+            }
+            else if (map is ImHashMap<K, V>.Leaf5Plus l51)
+            {
+                var l = l51.L;
+                ImHashMap<K, V>.Entry e0 = l.Entry0, e1 = l.Entry1, e2 = l.Entry2, e3 = l.Entry3, e4 = l.Entry4, pp = l51.Plus;
+                ImHashMap.InsertInOrder(pp.Hash, ref pp, ref e0, ref e1, ref e2, ref e3, ref e4);
+                i = e0.ForEach(ref state, i, handler);
+                i = e1.ForEach(ref state, i, handler);
+                i = e2.ForEach(ref state, i, handler);
+                i = e3.ForEach(ref state, i, handler);
+                i = e4.ForEach(ref state, i, handler);
+                i = pp.ForEach(ref state, i, handler);
+            }
+            else if (map is ImHashMap<K, V>.Leaf5PlusPlus l511)
+            {
+                var l = l511.L.L;
+                ImHashMap<K, V>.Entry e0 = l.Entry0, e1 = l.Entry1, e2 = l.Entry2, e3 = l.Entry3, e4 = l.Entry4, p_ = l511.Plus, pp = l511.L.Plus;
+                ImHashMap.InsertInOrder(pp.Hash, ref pp, ref e0, ref e1, ref e2, ref e3, ref e4);
+                ImHashMap.InsertInOrder(p_.Hash, ref p_, ref e0, ref e1, ref e2, ref e3, ref e4, ref pp);
+                i = e0.ForEach(ref state, i, handler);
+                i = e1.ForEach(ref state, i, handler);
+                i = e2.ForEach(ref state, i, handler);
+                i = e3.ForEach(ref state, i, handler);
+                i = e4.ForEach(ref state, i, handler);
+                i = pp.ForEach(ref state, i, handler);
+                i = p_.ForEach(ref state, i, handler);
+            }
+            else if (map is ImHashMap<K, V>.Entry l1)
+                i = l1.ForEach(ref state, i, handler);
+
+            if (b21LeftWasEnumerated != null)
+                continue;
+
+            if (count == 0)
+                break;
+
+            var b = parents.Get(--count);
+            if (b is ImHashMap<K, V>.Branch2Base pb2)
+            {
+                i = pb2.MidEntry.ForEach(ref state, i, handler);
+                map = pb2.Right;
+            }
+            else if (b != _enumerationB3Tombstone)
+            {
+                var pb3 = (ImHashMap<K, V>.Branch3Base)b;
+                i = pb3.Entry0.ForEach(ref state, i, handler);
+                map = pb3.Middle;
+                parents.Put(_enumerationB3Tombstone, ++count);
+                ++count;
+            }
+            else
+            {
+                var pb3 = (ImHashMap<K, V>.Branch3Base)parents.Get(--count);
+                i = pb3.Entry1.ForEach(ref state, i, handler);
+                map = pb3.Right;
+            }
+        }
+    }
+
     /// <summary>Do something for each entry.
     /// The `parents` parameter allows to reuse the stack memory used for the traversal between multiple calls.
     /// So you may pass the empty `parents` into the first `Enumerate` and then keep passing the same `parents` into the subsequent calls</summary>
@@ -5883,13 +8333,348 @@ public static class ImHashMap
     [MethodImpl((MethodImplOptions)256)]
     public static bool Contains<V>(this ImHashMap<int, V> map, int key) => map.GetEntryOrNull(key) != null;
 
+    // ── Unified IEq<K> Entry Engine (zero generic virtual dispatch; JIT-specialized per struct TEq) ──
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static ImHashMapEntry<K, V> MatchEntry<K, V, TEq>(ImHashMap<K, V>.Entry entry, K key, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        if (entry is KVEntry<K, V> kv)
+            return eq.Equals(kv._key, key) ? kv : null;
+        if (entry is ImHashMap<K, V>.HashConflictingEntry hc)
+            return MatchConflict(hc.Conflicts, key, eq);
+        return (ImHashMapEntry<K, V>)entry; // VEntry<V> (K == int, hash already matched)
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ImHashMapEntry<K, V> MatchConflict<K, V, TEq>(KVEntry<K, V>[] cs, K key, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        for (var i = cs.Length - 1; i >= 0; --i)
+            if (eq.Equals(cs[i]._key, key))
+                return cs[i];
+        return null;
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static V GetValueOrDefaultSameHash<K, V, TEq>(ImHashMap<K, V>.Entry entry, K key, TEq eq, V defaultValue = default)
+        where TEq : struct, IEq<K>
+    {
+        if (entry is KVEntry<K, V> kv)
+            return eq.Equals(kv._key, key) ? kv.Value : defaultValue;
+        if (entry is ImHashMap<K, V>.HashConflictingEntry hc)
+            return MatchConflict(hc.Conflicts, key, eq) is KVEntry<K, V> found ? found.Value : defaultValue;
+        return ((ImHashMapEntry<K, V>)entry).Value;
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static ImHashMap<K, V>.Entry AddOrUpdateSameHash<K, V, TEq>(
+        ImHashMap<K, V>.Entry oldEntry, ImHashMapEntry<K, V> newEntry, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        if (oldEntry is KVEntry<K, V> kv)
+        {
+            var e = (KVEntry<K, V>)newEntry;
+            return eq.Equals(kv._key, e._key) ? e : new ImHashMap<K, V>.HashConflictingEntry(oldEntry.Hash, kv, e);
+        }
+        if (oldEntry is ImHashMap<K, V>.HashConflictingEntry hc)
+            return AddOrUpdateConflict(hc, (KVEntry<K, V>)newEntry, null, eq);
+        return newEntry;
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static ImHashMap<K, V>.Entry AddOrUpdateSameHash<K, V, TEq>(
+        ImHashMap<K, V>.Entry oldEntry, ImHashMapEntry<K, V> newEntry, Update<K, V> update, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        if (oldEntry is KVEntry<K, V> kv)
+        {
+            var e = (KVEntry<K, V>)newEntry;
+            return eq.Equals(kv._key, e._key)
+                ? new KVEntry<K, V>(oldEntry.Hash, kv._key, update(kv._key, kv.Value, e.Value))
+                : new ImHashMap<K, V>.HashConflictingEntry(oldEntry.Hash, kv, e);
+        }
+        if (oldEntry is ImHashMap<K, V>.HashConflictingEntry hc)
+            return AddOrUpdateConflict(hc, (KVEntry<K, V>)newEntry, update, eq);
+        var oldIm = (ImHashMapEntry<K, V>)oldEntry;
+        return oldIm.CreateWithValue(update(oldIm.Key, oldIm.Value, newEntry.Value));
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static ImHashMap<K, V>.Entry AddOrUpdateSameHash<K, V, R, TEq>(
+        ImHashMap<K, V>.Entry oldEntry, ImHashMapEntry<K, V> newEntry, ref R result, Update<K, V, R> update, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        if (oldEntry is KVEntry<K, V> kv)
+        {
+            var e = (KVEntry<K, V>)newEntry;
+            return eq.Equals(kv._key, e._key)
+                ? new KVEntry<K, V>(oldEntry.Hash, kv._key, update(kv._key, kv.Value, e.Value, ref result))
+                : new ImHashMap<K, V>.HashConflictingEntry(oldEntry.Hash, kv, e);
+        }
+        if (oldEntry is ImHashMap<K, V>.HashConflictingEntry hc)
+            return AddOrUpdateConflict(hc, (KVEntry<K, V>)newEntry, ref result, update, eq);
+        var oldIm = (ImHashMapEntry<K, V>)oldEntry;
+        return oldIm.CreateWithValue(update(oldIm.Key, oldIm.Value, newEntry.Value, ref result));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ImHashMap<K, V>.Entry AddOrUpdateConflict<K, V, TEq>(
+        ImHashMap<K, V>.HashConflictingEntry hc, KVEntry<K, V> e, Update<K, V> update, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        var key = e._key;
+        var cs = hc.Conflicts;
+        var i = cs.Length - 1;
+        while (i != -1 && !eq.Equals(cs[i]._key, key)) --i;
+        if (i == -1)
+            return new ImHashMap<K, V>.HashConflictingEntry(hc.Hash, cs.AppendToNonEmpty(e));
+        if (update != null)
+            e = new KVEntry<K, V>(hc.Hash, key, update(key, cs[i].Value, e.Value));
+        return new ImHashMap<K, V>.HashConflictingEntry(hc.Hash, cs.UpdateNonEmpty(e, i));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ImHashMap<K, V>.Entry AddOrUpdateConflict<K, V, R, TEq>(
+        ImHashMap<K, V>.HashConflictingEntry hc, KVEntry<K, V> e, ref R result, Update<K, V, R> update, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        var key = e._key;
+        var cs = hc.Conflicts;
+        var i = cs.Length - 1;
+        while (i != -1 && !eq.Equals(cs[i]._key, key)) --i;
+        if (i == -1)
+            return new ImHashMap<K, V>.HashConflictingEntry(hc.Hash, cs.AppendToNonEmpty(e));
+        if (update != null)
+            e = new KVEntry<K, V>(hc.Hash, key, update(key, cs[i].Value, e.Value, ref result));
+        return new ImHashMap<K, V>.HashConflictingEntry(hc.Hash, cs.UpdateNonEmpty(e, i));
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static ImHashMap<K, V> ResolveMapOrReplaceEntry<K, V, TEq>(
+        ImHashMap<K, V> mapOrOldEntry, ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        if (mapOrOldEntry is ImHashMap<K, V>.Entry oldEntry)
+            return oldEntry == newEntry ? oldEntry : oldMap.ReplaceEntry(oldEntry, AddOrUpdateSameHash(oldEntry, newEntry, eq));
+        return mapOrOldEntry;
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static ImHashMap<K, V> ResolveEntryOrReplacedMap<K, V, TEq>(
+        ImHashMap<K, V> mapOrOldEntry, ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        if (mapOrOldEntry is ImHashMap<K, V>.Entry oldEntry)
+        {
+            if (oldEntry == newEntry)
+                return oldEntry;
+            if (oldEntry is KVEntry<K, V> kv)
+            {
+                var e = (KVEntry<K, V>)newEntry;
+                return eq.Equals(kv._key, e._key) ? kv : oldMap.ReplaceEntry(kv, new ImHashMap<K, V>.HashConflictingEntry(kv.Hash, kv, e));
+            }
+            if (oldEntry is ImHashMap<K, V>.HashConflictingEntry hc)
+                return ResolveEntryOrReplacedMapConflict(hc, oldMap, (KVEntry<K, V>)newEntry, eq);
+            return oldEntry;
+        }
+        return mapOrOldEntry;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ImHashMap<K, V> ResolveEntryOrReplacedMapConflict<K, V, TEq>(
+        ImHashMap<K, V>.HashConflictingEntry hc, ImHashMap<K, V> oldMap, KVEntry<K, V> e, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        var cs = hc.Conflicts;
+        var i = cs.Length - 1;
+        while (i != -1 && !eq.Equals(cs[i]._key, e._key)) --i;
+        return i != -1 ? cs[i] : oldMap.ReplaceEntry(hc, new ImHashMap<K, V>.HashConflictingEntry(hc.Hash, cs.AppendToNonEmpty(e)));
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static ImHashMap<K, V> ResolveAddOrKeep<K, V, TEq>(
+        ImHashMap<K, V> mapOrOldEntry, ImHashMap<K, V> oldMap, ImHashMapEntry<K, V> newEntry, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        if (mapOrOldEntry is ImHashMap<K, V>.Entry oldEntry)
+        {
+            if (oldEntry == newEntry)
+                return oldEntry;
+            if (oldEntry is KVEntry<K, V> kv)
+            {
+                var e = (KVEntry<K, V>)newEntry;
+                return eq.Equals(kv._key, e._key) ? oldMap : oldMap.ReplaceEntry(kv, new ImHashMap<K, V>.HashConflictingEntry(kv.Hash, kv, e));
+            }
+            if (oldEntry is ImHashMap<K, V>.HashConflictingEntry hc)
+                return ResolveAddOrKeepConflict(hc, oldMap, (KVEntry<K, V>)newEntry, eq);
+            return oldMap;
+        }
+        return mapOrOldEntry;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ImHashMap<K, V> ResolveAddOrKeepConflict<K, V, TEq>(
+        ImHashMap<K, V>.HashConflictingEntry hc, ImHashMap<K, V> oldMap, KVEntry<K, V> e, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        var cs = hc.Conflicts;
+        var i = cs.Length - 1;
+        while (i != -1 && !eq.Equals(cs[i]._key, e._key)) --i;
+        return i != -1 ? oldMap : oldMap.ReplaceEntry(hc, new ImHashMap<K, V>.HashConflictingEntry(hc.Hash, cs.AppendToNonEmpty(e)));
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static ImHashMap<K, V>.Entry UpdatedOrNullSameHash<K, V, TEq>(
+        ImHashMap<K, V>.Entry oldEntry, ImHashMapEntry<K, V> newEntry, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        if (oldEntry is KVEntry<K, V> kv)
+        {
+            var e = (KVEntry<K, V>)newEntry;
+            return eq.Equals(kv._key, e._key) ? e : null;
+        }
+        if (oldEntry is ImHashMap<K, V>.HashConflictingEntry hc)
+            return UpdatedOrNullConflict(hc, (KVEntry<K, V>)newEntry, eq);
+        return newEntry;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ImHashMap<K, V>.Entry UpdatedOrNullConflict<K, V, TEq>(
+        ImHashMap<K, V>.HashConflictingEntry hc, KVEntry<K, V> e, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        var cs = hc.Conflicts;
+        var i = cs.Length - 1;
+        while (i != -1 && !eq.Equals(cs[i]._key, e._key)) --i;
+        return i == -1 ? null : new ImHashMap<K, V>.HashConflictingEntry(hc.Hash, cs.UpdateNonEmpty(e, i));
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static ImHashMap<K, V>.Entry UpdatedOrNullSameHash<K, V, TEq>(
+        ImHashMap<K, V>.Entry oldEntry, K key, V value, Update<K, V> update, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        if (oldEntry is KVEntry<K, V> kv)
+        {
+            if (!eq.Equals(kv._key, key))
+                return null;
+            value = update(key, kv.Value, value);
+            return ReferenceEquals(kv.Value, value) ? null : new KVEntry<K, V>(kv.Hash, key, value);
+        }
+        if (oldEntry is ImHashMap<K, V>.HashConflictingEntry hc)
+            return UpdatedOrNullConflict(hc, key, value, update, eq);
+        var oldIm = (ImHashMapEntry<K, V>)oldEntry;
+        return oldIm.CreateWithValue(update(oldIm.Key, oldIm.Value, value));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ImHashMap<K, V>.Entry UpdatedOrNullConflict<K, V, TEq>(
+        ImHashMap<K, V>.HashConflictingEntry hc, K key, V value, Update<K, V> update, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        var cs = hc.Conflicts;
+        var i = cs.Length - 1;
+        while (i != -1 && !eq.Equals(cs[i]._key, key)) --i;
+        if (i == -1)
+            return null;
+        if (update != null)
+        {
+            var oldValue = cs[i].Value;
+            value = update(key, oldValue, value);
+            if (ReferenceEquals(oldValue, value))
+                return null;
+        }
+        return new ImHashMap<K, V>.HashConflictingEntry(hc.Hash, cs.UpdateNonEmpty(new KVEntry<K, V>(hc.Hash, key, value), i));
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static ImHashMap<K, V>.Entry RemovedOrNullSameHash<K, V, TEq>(
+        ImHashMap<K, V>.Entry oldEntry, K key, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        if (oldEntry is KVEntry<K, V> kv)
+            return eq.Equals(kv._key, key) ? kv : null;
+        if (oldEntry is ImHashMap<K, V>.HashConflictingEntry hc)
+            return RemovedOrNullConflict(hc, key, eq);
+        return oldEntry;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ImHashMap<K, V>.Entry RemovedOrNullConflict<K, V, TEq>(
+        ImHashMap<K, V>.HashConflictingEntry hc, K key, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        var cs = hc.Conflicts;
+        var n = cs.Length;
+        var i = n - 1;
+        while (i != -1 && !eq.Equals(cs[i]._key, key)) --i;
+        if (i == -1)
+            return null;
+        if (n == 2)
+            return i == 0 ? cs[1] : cs[0];
+        var newConflicts = new KVEntry<K, V>[n -= 1];
+        if (i > 0)
+            Array.Copy(cs, 0, newConflicts, 0, i);
+        if (i < n)
+            Array.Copy(cs, i + 1, newConflicts, i, n - i);
+        return new ImHashMap<K, V>.HashConflictingEntry(hc.Hash, newConflicts);
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    internal static ImHashMap<K, V>.Entry AppendOrUpdateInPlaceOrKeepSameHash<K, V, S, TEq>(
+        ImHashMap<K, V>.Entry oldEntry, S state, ImHashMapEntry<K, V> newEntry,
+        ImHashMap<K, V>.UpdaterInPlaceOrKeeper<S> updateOrKeep, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        if (oldEntry is KVEntry<K, V> kv)
+        {
+            var e = (KVEntry<K, V>)newEntry;
+            return !eq.Equals(kv._key, e._key)
+                ? new ImHashMap<K, V>.HashConflictingEntry(kv.Hash, kv, e)
+                : updateOrKeep(state, kv, e) != kv ? e : kv;
+        }
+        if (oldEntry is ImHashMap<K, V>.HashConflictingEntry hc)
+            return AppendOrUpdateConflict(hc, state, (KVEntry<K, V>)newEntry, updateOrKeep, eq);
+        var oldIm = (ImHashMapEntry<K, V>)oldEntry;
+        return updateOrKeep(state, oldIm, newEntry) != oldIm ? newEntry : oldIm;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ImHashMap<K, V>.Entry AppendOrUpdateConflict<K, V, S, TEq>(
+        ImHashMap<K, V>.HashConflictingEntry hc, S state, KVEntry<K, V> e,
+        ImHashMap<K, V>.UpdaterInPlaceOrKeeper<S> updateOrKeep, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        var cs = hc.Conflicts;
+        var i = cs.Length - 1;
+        while (i != -1 && !eq.Equals(cs[i]._key, e._key)) --i;
+        return i == -1
+            ? new ImHashMap<K, V>.HashConflictingEntry(hc.Hash, cs.AppendToNonEmpty(e))
+            : updateOrKeep(state, cs[i], e) != cs[i]
+            ? new ImHashMap<K, V>.HashConflictingEntry(hc.Hash, cs.UpdateNonEmpty(e, i))
+            : hc;
+    }
+
     /// <summary>Returns <see langword="true"/> if map contains the hash and key, otherwise returns <see langword="false"/></summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static bool Contains<K, V>(this ImHashMap<K, V> map, int hash, K key) => map.GetEntryOrDefault(hash, key) != null;
+    public static bool Contains<K, V>(this ImHashMap<K, V> map, int hash, K key) =>
+        map.GetEntryOrDefault(hash, key, default(DefaultEq<K>)) != null;
 
     /// <summary>Returns <see langword="true"/> if map contains the key, otherwise returns <see langword="false"/></summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static bool Contains<K, V>(this ImHashMap<K, V> map, K key) => map.GetEntryOrDefault(key.GetHashCode(), key) != null;
+    public static bool Contains<K, V>(this ImHashMap<K, V> map, K key) =>
+        map.GetEntryOrDefault(key.GetHashCode(), key, default(DefaultEq<K>)) != null;
+
+    /// <summary>Returns <see langword="true"/> if map contains the hash and key under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static bool Contains<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, TEq eq) where TEq : struct, IEq<K> =>
+        map.GetEntryOrDefault(hash, key, eq) != null;
+
+    /// <summary>Returns <see langword="true"/> if map contains the key under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static bool Contains<K, V, TEq>(this ImHashMap<K, V> map, K key, TEq eq) where TEq : struct, IEq<K> =>
+        map.GetEntryOrDefault(eq.GetHashCode(key), key, eq) != null;
 
     /// <summary>Returns the entry ASSUMING it is present otherwise its behavior is UNDEFINED.
     /// You can use the method after the Add and Update methods on the same map instance - 
@@ -5898,44 +8683,65 @@ public static class ImHashMap
     public static ImHashMapEntry<int, V> GetSurePresent<V>(this ImHashMap<int, V> map, int hash) =>
         (VEntry<V>)map.GetSurePresentEntry(hash);
 
+    /// <summary>Returns the entry ASSUMING it is present otherwise its behavior is UNDEFINED.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMapEntry<K, V> GetSurePresent<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, TEq eq)
+        where TEq : struct, IEq<K> =>
+        MatchEntry(map.GetSurePresentEntry(hash), key, eq);
+
     /// <summary>Returns the entry ASSUMING it is present otherwise its behavior is UNDEFINED.
     /// You can use the method after the Add and Update methods on the same map instance - 
     /// because the map is immutable and for sure contains added or updated entry.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMapEntry<K, V> GetSurePresent<K, V>(this ImHashMap<K, V> map, int hash, K key) =>
-        map.GetSurePresentEntry(hash).GetOrNullWithTheSameHash(key);
+        MatchEntry(map.GetSurePresentEntry(hash), key, default(DefaultEq<K>));
 
     /// <summary>Returns the entry ASSUMING it is present otherwise its behavior is UNDEFINED.
     /// You can use the method after the Add and Update methods on the same map instance - 
     /// because the map is immutable and for sure contains added or updated entry.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMapEntry<K, V> GetSurePresentByReferenceEquals<K, V>(this ImHashMap<K, V> map, int hash, K key) =>
-        map.GetSurePresentEntry(hash).GetOrNullWithTheSameHashByReferenceEquals(key);
+        MatchEntry(map.GetSurePresentEntry(hash), key, default(ObjectRefEq<K>));
 
     /// <summary>Lookup for the entry by hash, returns the found entry or `null`.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMapEntry<int, V> GetEntryOrDefault<V>(this ImHashMap<int, V> map, int hash) =>
         (VEntry<V>)map.GetEntryOrNull(hash);
 
+    /// <summary>Lookup for the entry by key and hash under <paramref name="eq"/>, returns the found entry or `null`.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMapEntry<K, V> GetEntryOrDefault<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        var e = map.GetEntryOrNull(hash);
+        return e != null ? MatchEntry(e, key, eq) : null;
+    }
+
+    /// <summary>Lookup for the entry by key under <paramref name="eq"/>, returns the found entry or `null`.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMapEntry<K, V> GetEntryOrDefault<K, V, TEq>(this ImHashMap<K, V> map, K key, TEq eq)
+        where TEq : struct, IEq<K> =>
+        map.GetEntryOrDefault(eq.GetHashCode(key), key, eq);
+
     /// <summary>Lookup for the entry by key and hash, returns the found entry or `null`.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMapEntry<K, V> GetEntryOrDefault<K, V>(this ImHashMap<K, V> map, int hash, K key) =>
-        map.GetEntryOrNull(hash)?.GetOrNullWithTheSameHash(key);
+        map.GetEntryOrDefault(hash, key, default(DefaultEq<K>));
 
     /// <summary>Lookup for the entry by key and hash, returns the found entry or `null`.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMapEntry<K, V> GetEntryOrDefault<K, V>(this ImHashMap<K, V> map, K key) =>
-        map.GetEntryOrNull(key.GetHashCode())?.GetOrNullWithTheSameHash(key);
+        map.GetEntryOrDefault(key.GetHashCode(), key, default(DefaultEq<K>));
 
     /// <summary>Lookup for the entry by key and hash, comparing the key by reference, returns the found entry or `null`.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMapEntry<K, V> GetEntryOrDefaultByReferenceEquals<K, V>(this ImHashMap<K, V> map, int hash, K key) where K : class =>
-        map.GetEntryOrNull(hash)?.GetOrNullWithTheSameHashByReferenceEquals(key);
+        map.GetEntryOrDefault(hash, key, default(ObjectRefEq<K>));
 
     /// <summary>Lookup for the entry by key and hash, comparing the key by reference, returns the found entry or `null`.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMapEntry<K, V> GetEntryOrDefaultByReferenceEquals<K, V>(this ImHashMap<K, V> map, K key) where K : class =>
-        map.GetEntryOrNull(key.GetHashCode())?.GetOrNullWithTheSameHashByReferenceEquals(key);
+        map.GetEntryOrDefault(key.GetHashCode(), key, default(ObjectRefEq<K>));
 
     /// <summary>Lookup for the value by hash, returns the default `V` if hash is not found.</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -5953,43 +8759,52 @@ public static class ImHashMap
         return e != null ? e.Value : defaultValue;
     }
 
+    /// <summary>Lookup for the value by hash and key under <paramref name="eq"/>, returns <paramref name="defaultValue"/> if not found.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static V GetValueOrDefault<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, TEq eq, V defaultValue = default)
+        where TEq : struct, IEq<K>
+    {
+        var e = map.GetEntryOrNull(hash);
+        return e != null ? GetValueOrDefaultSameHash(e, key, eq, defaultValue) : defaultValue;
+    }
+
+    /// <summary>Lookup for the value by key under <paramref name="eq"/>, returns <paramref name="defaultValue"/> if not found.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static V GetValueOrDefault<K, V, TEq>(this ImHashMap<K, V> map, K key, TEq eq, V defaultValue = default)
+        where TEq : struct, IEq<K> =>
+        map.GetValueOrDefault(eq.GetHashCode(key), key, eq, defaultValue);
+
     /// <summary>Lookup for the value by hash, returns the default `V` if hash is not found.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static V GetValueOrDefault<K, V>(this ImHashMap<K, V> map, int hash, K key) =>
-        map.GetEntryOrNull(hash)?.GetOrNullWithTheSameHash(key) is KVEntry<K, V> kv ? kv.Value : default;
+        map.GetValueOrDefault(hash, key, default(DefaultEq<K>));
 
     /// <summary>Lookup for the value by hash, returns the default `V` if hash is not found.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static V GetValueOrDefault<K, V>(this ImHashMap<K, V> map, int hash, K key, V defaultValue) =>
-        map.GetEntryOrNull(hash)?.GetOrNullWithTheSameHash(key) is KVEntry<K, V> kv ? kv.Value : defaultValue;
+        map.GetValueOrDefault(hash, key, default(DefaultEq<K>), defaultValue);
 
     /// <summary>Lookup for the value by key and its hash, returns the default `V` if hash is not found.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static V GetValueOrDefault<K, V>(this ImHashMap<K, V> map, K key) =>
-        map.GetEntryOrNull(key.GetHashCode())?.GetOrNullWithTheSameHash(key) is KVEntry<K, V> kv ? kv.Value : default;
+        map.GetValueOrDefault(key.GetHashCode(), key, default(DefaultEq<K>));
 
     /// <summary>Lookup for the value by key and its hash, returns the default `V` if hash is not found.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static V GetValueOrDefault<K, V>(this ImHashMap<K, V> map, K key, V defaultValue) =>
-        map.GetEntryOrNull(key.GetHashCode())?.GetOrNullWithTheSameHash(key) is KVEntry<K, V> kv ? kv.Value : defaultValue;
+        map.GetValueOrDefault(key.GetHashCode(), key, default(DefaultEq<K>), defaultValue);
 
     /// <summary>Lookup for the value by the key using the hash and checking the key with the `object.ReferenceEquals` for equality,
     ///  returns found value or the default value if not found</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static V GetValueOrDefaultByReferenceEquals<K, V>(this ImHashMap<K, V> map, int hash, K key) where K : class
-    {
-        var e = map.GetEntryOrNull(hash);
-        return e != null ? e.GetValueOrDefaultWithTheSameHashByReferenceEquals(key) : default;
-    }
+    public static V GetValueOrDefaultByReferenceEquals<K, V>(this ImHashMap<K, V> map, int hash, K key) where K : class =>
+        map.GetValueOrDefault(hash, key, default(ObjectRefEq<K>));
 
     /// <summary>Lookup for the value by the key using the hash and checking the key with the `object.ReferenceEquals` for equality,
     ///  returns found value or the default value if not found</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static V GetValueOrDefaultByReferenceEquals<K, V>(this ImHashMap<K, V> map, K key) where K : class
-    {
-        var e = map.GetEntryOrNull(key.GetHashCode());
-        return e != null ? e.GetValueOrDefaultWithTheSameHashByReferenceEquals(key) : default;
-    }
+    public static V GetValueOrDefaultByReferenceEquals<K, V>(this ImHashMap<K, V> map, K key) where K : class =>
+        map.GetValueOrDefault(key.GetHashCode(), key, default(ObjectRefEq<K>));
 
     /// <summary>Lookup for the value by its hash, returns the `true` and the found value or the `false` otherwise</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6005,44 +8820,51 @@ public static class ImHashMap
         return false;
     }
 
-    /// <summary>Lookup for the value by its key, returns the `true` and the found value or the `false` otherwise</summary>
+    /// <summary>Lookup for the value by its hash and key under <paramref name="eq"/>.</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static bool TryFind<K, V>(this ImHashMap<K, V> map, int hash, K key, out V value)
+    public static bool TryFind<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, out V value, TEq eq)
+        where TEq : struct, IEq<K>
     {
-        var kv = map.GetEntryOrNull(hash)?.GetOrNullWithTheSameHash(key);
-        if (kv != null)
+        var e = map.GetEntryOrNull(hash);
+        if (e != null)
         {
-            value = kv.Value;
-            return true;
+            var found = MatchEntry(e, key, eq);
+            if (found != null)
+            {
+                value = found.Value;
+                return true;
+            }
         }
         value = default;
         return false;
     }
+
+    /// <summary>Lookup for the value by its key under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static bool TryFind<K, V, TEq>(this ImHashMap<K, V> map, K key, out V value, TEq eq)
+        where TEq : struct, IEq<K> =>
+        map.TryFind(eq.GetHashCode(key), key, out value, eq);
+
+    /// <summary>Lookup for the value by its key, returns the `true` and the found value or the `false` otherwise</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static bool TryFind<K, V>(this ImHashMap<K, V> map, int hash, K key, out V value) =>
+        map.TryFind(hash, key, out value, default(DefaultEq<K>));
 
     /// <summary>Lookup for the value by the key using its hash and checking the key with the `object.Equals` for equality,
     /// returns the `true` and the found value or the `false` otherwise</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static bool TryFind<K, V>(this ImHashMap<K, V> map, K key, out V value) =>
-        map.TryFind(key.GetHashCode(), key, out value);
+        map.TryFind(key.GetHashCode(), key, out value, default(DefaultEq<K>));
 
     /// <summary>Lookup for the value by its key, returns the `true` and the found value or the `false` otherwise</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static bool TryFindByReferenceEquals<K, V>(this ImHashMap<K, V> map, int hash, K key, out V value) where K : class
-    {
-        var kv = map.GetEntryOrNull(hash)?.GetOrNullWithTheSameHashByReferenceEquals(key);
-        if (kv != null)
-        {
-            value = kv.Value;
-            return true;
-        }
-        value = default;
-        return false;
-    }
+    public static bool TryFindByReferenceEquals<K, V>(this ImHashMap<K, V> map, int hash, K key, out V value) where K : class =>
+        map.TryFind(hash, key, out value, default(ObjectRefEq<K>));
 
     /// <summary>Lookup for the value by its key, returns the `true` and the found value or the `false` otherwise</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static bool TryFindByReferenceEquals<K, V>(this ImHashMap<K, V> map, K key, out V value) where K : class =>
-        map.TryFindByReferenceEquals(key.GetHashCode(), key, out value);
+        map.TryFind(key.GetHashCode(), key, out value, default(ObjectRefEq<K>));
 
     /// <summary>Creates the entry with the `int` key (which will be used as the hash)</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6063,6 +8885,11 @@ public static class ImHashMap
     /// <summary>Creates the entry with the key, value and hash of `key.GetHashCode()`</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMapEntry<K, V> EntryWithHash<K, V>(K key, V value) => new KVEntry<K, V>(key.GetHashCode(), key, value);
+
+    /// <summary>Creates the entry with the key, value and hash computed by <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMapEntry<K, V> EntryWithHash<K, V, TEq>(K key, V value, TEq eq) where TEq : struct, IEq<K> =>
+        new KVEntry<K, V>(eq.GetHashCode(key), key, value);
 
     /// <summary>Creates the entry but without assigning its value yet</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6233,27 +9060,38 @@ public static class ImHashMap
     public static ImHashMap<int, V> AddOrGetEntry<V>(this ImHashMap<int, V> map, ImHashMapEntry<int, V> newEntry) =>
         map.AddOrGetEntry(newEntry.Hash, newEntry);
 
+    /// <summary>Adds the entry under <paramref name="eq"/> and returns the new map or the found existing entry.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrGetEntry<K, V, TEq>(this ImHashMap<K, V> map, ImHashMapEntry<K, V> newEntry, TEq eq)
+        where TEq : struct, IEq<K> =>
+        ResolveEntryOrReplacedMap(map.AddOrGetEntry(newEntry.Hash, newEntry), map, newEntry, eq);
+
     /// <summary>Adds the entry and returns the new map or if the hash is present then return the found entry or the newEntry if the map is empty.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<K, V> AddOrGetEntry<K, V>(this ImHashMap<K, V> map, ImHashMapEntry<K, V> newEntry) =>
-        map.AddOrGetEntry(newEntry.Hash, newEntry).GetEntryOrReplacedMapWithTheSameHash(map, newEntry);
+        ResolveEntryOrReplacedMap(map.AddOrGetEntry(newEntry.Hash, newEntry), map, newEntry, default(DefaultEq<K>));
 
     /// <summary>Adds the entry and returns the new map or if the hash is present then return the found entry or the newEntry if the map is empty.
     /// The entry key is compared by the `ReferenceEquals`</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<K, V> AddOrGetEntryByReferenceEquals<K, V>(this ImHashMap<K, V> map, ImHashMapEntry<K, V> newEntry) =>
-        map.AddOrGetEntry(newEntry.Hash, newEntry).GetEntryOrReplacedMapWithTheSameHashByReferenceEquals(map, newEntry);
+        ResolveEntryOrReplacedMap(map.AddOrGetEntry(newEntry.Hash, newEntry), map, newEntry, default(ObjectRefEq<K>));
+
+    /// <summary>Adds or updates (no in-place mutation) the map with the new entry under <paramref name="eq"/>, always returning the NEW map!</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrUpdateEntry<K, V, TEq>(this ImHashMap<K, V> map, ImHashMapEntry<K, V> newEntry, TEq eq)
+        where TEq : struct, IEq<K> =>
+        ResolveMapOrReplaceEntry(map.AddOrGetEntry(newEntry.Hash, newEntry), map, newEntry, eq);
 
     /// <summary>Adds or updates (no in-place mutation) the map with the new entry, always returning the NEW map!</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<K, V> AddOrUpdateEntry<K, V>(this ImHashMap<K, V> map, ImHashMapEntry<K, V> newEntry) =>
-        // calling GetMapOrReplaceWithEntry overload instead of the previously inlined logic of checking the entry improves the performance for up to 10 items map by 10% (like because of inlining kicking in)!
-        map.AddOrGetEntry(newEntry.Hash, newEntry).GetMapOrReplaceWithEntry(map, newEntry);
+        ResolveMapOrReplaceEntry(map.AddOrGetEntry(newEntry.Hash, newEntry), map, newEntry, default(DefaultEq<K>));
 
     /// <summary>Adds or updates (no in-place mutation) the map with the new entry, always returning the NEW map!</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<K, V> AddOrUpdateEntryByReferenceEquals<K, V>(this ImHashMap<K, V> map, ImHashMapEntry<K, V> newEntry) =>
-        map.AddOrGetEntry(newEntry.Hash, newEntry).GetMapOrReplaceWithEntryByReferenceEquals(map, newEntry);
+        ResolveMapOrReplaceEntry(map.AddOrGetEntry(newEntry.Hash, newEntry), map, newEntry, default(ObjectRefEq<K>));
 
     /// <summary>Adds or updates (no in-place mutation) the map with value by the passed hash and key, always returning the NEW map!</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6264,6 +9102,18 @@ public static class ImHashMap
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<int, V> AddSureNotPresent<V>(this ImHashMap<int, V> map, int hash, V value) =>
         map.AddSureNotPresentEntry(Entry(hash, value));
+
+    /// <summary>Adds or updates the map with value by hash and key under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrUpdate<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, V value, TEq eq)
+        where TEq : struct, IEq<K> =>
+        map.AddOrUpdateEntry(Entry(hash, key, value), eq);
+
+    /// <summary>Adds or updates the map with value by key under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrUpdate<K, V, TEq>(this ImHashMap<K, V> map, K key, V value, TEq eq)
+        where TEq : struct, IEq<K> =>
+        map.AddOrUpdateEntry(EntryWithHash(key, value, eq), eq);
 
     /// <summary>Adds or updates (no in-place mutation) the map with value by the passed hash and key, always returning the NEW map!</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6313,47 +9163,93 @@ public static class ImHashMap
             : mapOrOldEntry;
     }
 
-    /// <summary>Adds or updates (no in-place mutation) the map with value by the passed key, always returning the NEW map!</summary>
+    /// <summary>Adds or updates the map with value and update delegate under <paramref name="eq"/>.</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static ImHashMap<K, V> AddOrUpdate<K, V>(this ImHashMap<K, V> map, int hash, K key, V value, Update<K, V> update)
+    public static ImHashMap<K, V> AddOrUpdate<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, V value, Update<K, V> update, TEq eq)
+        where TEq : struct, IEq<K>
     {
         var newEntry = Entry(hash, key, value);
         var mapOrOldEntry = map.AddOrGetEntry(hash, newEntry);
         return mapOrOldEntry is ImHashMap<K, V>.Entry oldEntry && oldEntry != newEntry
-            ? map.ReplaceEntry(oldEntry, oldEntry.AddOrUpdateWithTheSameHash(newEntry, update))
+            ? map.ReplaceEntry(oldEntry, AddOrUpdateSameHash(oldEntry, newEntry, update, eq))
             : mapOrOldEntry;
     }
 
+    /// <summary>Adds or updates the map with value and update delegate under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrUpdate<K, V, TEq>(this ImHashMap<K, V> map, K key, V value, Update<K, V> update, TEq eq)
+        where TEq : struct, IEq<K> =>
+        map.AddOrUpdate(eq.GetHashCode(key), key, value, update, eq);
+
     /// <summary>Adds or updates (no in-place mutation) the map with value by the passed key, always returning the NEW map!</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static ImHashMap<K, V> AddOrUpdateByReferenceEquals<K, V>(this ImHashMap<K, V> map, int hash, K key, V value, Update<K, V> update)
-    {
-        var newEntry = Entry(hash, key, value);
-        var mapOrOldEntry = map.AddOrGetEntry(hash, newEntry);
-        return mapOrOldEntry is ImHashMap<K, V>.Entry oldEntry && oldEntry != newEntry
-            ? map.ReplaceEntry(oldEntry, oldEntry.AddOrUpdateWithTheSameHashByReferenceEquals(newEntry, update))
-            : mapOrOldEntry;
-    }
+    public static ImHashMap<K, V> AddOrUpdate<K, V>(this ImHashMap<K, V> map, int hash, K key, V value, Update<K, V> update) =>
+        map.AddOrUpdate(hash, key, value, update, default(DefaultEq<K>));
+
+    /// <summary>Adds or updates (no in-place mutation) the map with value by the passed key, always returning the NEW map!</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrUpdateByReferenceEquals<K, V>(this ImHashMap<K, V> map, int hash, K key, V value, Update<K, V> update) =>
+        map.AddOrUpdate(hash, key, value, update, default(ObjectRefEq<K>));
 
     /// <summary>Adds or updates (no in-place mutation) the map with value by the passed key, always returning the NEW map!</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<K, V> AddOrUpdate<K, V>(this ImHashMap<K, V> map, K key, V value, Update<K, V> update) =>
-        map.AddOrUpdate(key.GetHashCode(), key, value, update);
+        map.AddOrUpdate(key.GetHashCode(), key, value, update, default(DefaultEq<K>));
+
+    /// <summary>Adds or updates (no in-place mutation) the map with value and ref result, always returning the NEW map!</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrUpdate<K, V, R, TEq>(this ImHashMap<K, V> map, int hash, K key, V value, ref R result, Update<K, V, R> update, TEq eq)
+        where TEq : struct, IEq<K>
+    {
+        var newEntry = Entry(hash, key, value);
+        var mapOrOldEntry = map.AddOrGetEntry(hash, newEntry);
+        return mapOrOldEntry is ImHashMap<K, V>.Entry oldEntry && oldEntry != newEntry
+            ? map.ReplaceEntry(oldEntry, AddOrUpdateSameHash(oldEntry, newEntry, ref result, update, eq))
+            : mapOrOldEntry;
+    }
+
+    /// <summary>Adds or updates (no in-place mutation) the map with value and ref result, always returning the NEW map!</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrUpdate<K, V, R>(this ImHashMap<K, V> map, int hash, K key, V value, ref R result, Update<K, V, R> update) =>
+        map.AddOrUpdate(hash, key, value, ref result, update, default(DefaultEq<K>));
+
+    /// <summary>Adds or updates (no in-place mutation) the map with value and ref result, always returning the NEW map!</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrUpdate<K, V, R>(this ImHashMap<K, V> map, K key, V value, ref R result, Update<K, V, R> update) =>
+        map.AddOrUpdate(key.GetHashCode(), key, value, ref result, update, default(DefaultEq<K>));
 
     /// <summary>Produces the new map with the new entry or keeps the existing map if the entry with the hash is already present</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<int, V> AddOrKeep<V>(this ImHashMap<int, V> map, int hash, V value) =>
         map.AddOrKeepEntry(Entry(hash, value));
 
+    /// <summary>Produces the new map with the new entry or keeps the existing map if present under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrKeepEntry<K, V, TEq>(this ImHashMap<K, V> map, ImHashMapEntry<K, V> newEntry, TEq eq)
+        where TEq : struct, IEq<K> =>
+        ResolveAddOrKeep(map.AddOrGetEntry(newEntry.Hash, newEntry), map, newEntry, eq);
+
     /// <summary>Produces the new map with the new entry or keeps the existing map if the entry with the key is already present</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<K, V> AddOrKeepEntry<K, V>(this ImHashMap<K, V> map, ImHashMapEntry<K, V> newEntry) =>
-        map.AddOrGetEntry(newEntry.Hash, newEntry).AddOrKeepWithTheSameHash(map, newEntry);
+        ResolveAddOrKeep(map.AddOrGetEntry(newEntry.Hash, newEntry), map, newEntry, default(DefaultEq<K>));
 
     /// <summary>Produces the new map with the new entry or keeps the existing map if the entry with the key is already present</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<K, V> AddOrKeepEntryByReferenceEquals<K, V>(this ImHashMap<K, V> map, ImHashMapEntry<K, V> newEntry) =>
-        map.AddOrGetEntry(newEntry.Hash, newEntry).AddOrKeepWithTheSameHashByReferenceEquals(map, newEntry);
+        ResolveAddOrKeep(map.AddOrGetEntry(newEntry.Hash, newEntry), map, newEntry, default(ObjectRefEq<K>));
+
+    /// <summary>Produces the new map with the new entry or keeps the existing map if present under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrKeep<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, V value, TEq eq)
+        where TEq : struct, IEq<K> =>
+        map.AddOrKeepEntry(Entry(hash, key, value), eq);
+
+    /// <summary>Produces the new map with the new entry or keeps the existing map if present under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> AddOrKeep<K, V, TEq>(this ImHashMap<K, V> map, K key, V value, TEq eq)
+        where TEq : struct, IEq<K> =>
+        map.AddOrKeepEntry(EntryWithHash(key, value, eq), eq);
 
     /// <summary>Produces the new map with the new entry or keeps the existing map if the entry with the key is already present</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6381,52 +9277,83 @@ public static class ImHashMap
         return entry == null ? map : map.ReplaceEntry(entry, EntryWithDefaultValue<V>(hash));
     }
 
-    /// <summary>Updates the map with the new value if the key is found otherwise returns the same unchanged map.</summary>
-    public static ImHashMap<K, V> Update<K, V>(this ImHashMap<K, V> map, int hash, K key, V value)
+    /// <summary>Updates the map with the new value under <paramref name="eq"/> if found, otherwise returns the unchanged map.</summary>
+    public static ImHashMap<K, V> Update<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, V value, TEq eq)
+        where TEq : struct, IEq<K>
     {
         var entry = map.GetEntryOrNull(hash);
         if (entry == null)
             return map;
-        var updated = entry.UpdatedOrNullWithTheSameHash(Entry(hash, key, value));
+        var updated = UpdatedOrNullSameHash(entry, Entry(hash, key, value), eq);
         return updated == null ? map : map.ReplaceEntry(entry, updated);
     }
+
+    /// <summary>Updates the map with the new value under <paramref name="eq"/> if found, otherwise returns the unchanged map.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> Update<K, V, TEq>(this ImHashMap<K, V> map, K key, V value, TEq eq)
+        where TEq : struct, IEq<K> =>
+        map.Update(eq.GetHashCode(key), key, value, eq);
+
+    /// <summary>Updates the map with the new value if the key is found otherwise returns the same unchanged map.</summary>
+    public static ImHashMap<K, V> Update<K, V>(this ImHashMap<K, V> map, int hash, K key, V value) =>
+        map.Update(hash, key, value, default(DefaultEq<K>));
 
     /// <summary>Updates the map with the new value if the key is found otherwise returns the same unchanged map.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<K, V> Update<K, V>(this ImHashMap<K, V> map, K key, V value) =>
-        map.Update(key.GetHashCode(), key, value);
+        map.Update(key.GetHashCode(), key, value, default(DefaultEq<K>));
 
-    // todo: @wip add ByReferenceEquals
-    /// <summary>Updates the map with the new value if the key is found otherwise returns the same unchanged map.</summary>
-    public static ImHashMap<K, V> UpdateToDefault<K, V>(this ImHashMap<K, V> map, int hash, K key)
+    /// <summary>Updates the map entry to default under <paramref name="eq"/> if found, otherwise returns the unchanged map.</summary>
+    public static ImHashMap<K, V> UpdateToDefault<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, TEq eq)
+        where TEq : struct, IEq<K>
     {
         var entry = map.GetEntryOrNull(hash);
         if (entry == null)
             return map;
-        var updated = entry.UpdatedOrNullWithTheSameHash(EntryWithDefaultValue<K, V>(hash, key));
+        var updated = UpdatedOrNullSameHash(entry, EntryWithDefaultValue<K, V>(hash, key), eq);
         return updated == null ? map : map.ReplaceEntry(entry, updated);
     }
+
+    /// <summary>Updates the map entry to default under <paramref name="eq"/> if found, otherwise returns the unchanged map.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> UpdateToDefault<K, V, TEq>(this ImHashMap<K, V> map, K key, TEq eq)
+        where TEq : struct, IEq<K> =>
+        map.UpdateToDefault(eq.GetHashCode(key), key, eq);
+
+    /// <summary>Updates the map entry to default comparing keys by reference if found, otherwise returns the unchanged map.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> UpdateToDefaultByReferenceEquals<K, V>(this ImHashMap<K, V> map, int hash, K key) where K : class =>
+        map.UpdateToDefault(hash, key, default(ObjectRefEq<K>));
+
+    /// <summary>Updates the map with the new value if the key is found otherwise returns the same unchanged map.</summary>
+    public static ImHashMap<K, V> UpdateToDefault<K, V>(this ImHashMap<K, V> map, int hash, K key) =>
+        map.UpdateToDefault(hash, key, default(DefaultEq<K>));
 
     /// <summary>Updates the map with the new value if the key is found otherwise returns the same unchanged map.</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<K, V> UpdateToDefault<K, V>(this ImHashMap<K, V> map, K key) =>
-        map.UpdateToDefault(key.GetHashCode(), key);
+        map.UpdateToDefault(key.GetHashCode(), key, default(DefaultEq<K>));
 
-    /// <summary>Updates the map with the new value and the `update` function if the key is found otherwise returns the same unchanged map.
-    /// If `update` returns the same map if the updated result is the same</summary>
-    public static ImHashMap<K, V> Update<K, V>(this ImHashMap<K, V> map, int hash, K key, V value, Update<K, V> update)
+    /// <summary>Updates the map with the new value and the `update` function under <paramref name="eq"/> if found.</summary>
+    public static ImHashMap<K, V> Update<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, V value, Update<K, V> update, TEq eq)
+        where TEq : struct, IEq<K>
     {
         var entry = map.GetEntryOrNull(hash);
         if (entry == null)
             return map;
-        var updated = entry.UpdatedOrNullWithTheSameHash(key, value, update);
+        var updated = UpdatedOrNullSameHash(entry, key, value, update, eq);
         return updated == null ? map : map.ReplaceEntry(entry, updated);
     }
 
     /// <summary>Updates the map with the new value and the `update` function if the key is found otherwise returns the same unchanged map.
     /// If `update` returns the same map if the updated result is the same</summary>
+    public static ImHashMap<K, V> Update<K, V>(this ImHashMap<K, V> map, int hash, K key, V value, Update<K, V> update) =>
+        map.Update(hash, key, value, update, default(DefaultEq<K>));
+
+    /// <summary>Updates the map with the new value and the `update` function if the key is found otherwise returns the same unchanged map.
+    /// If `update` returns the same map if the updated result is the same</summary>
     public static ImHashMap<K, V> Update<K, V>(this ImHashMap<K, V> map, K key, V value, Update<K, V> update) =>
-        map.Update(key.GetHashCode(), key, value, update);
+        map.Update(key.GetHashCode(), key, value, update, default(DefaultEq<K>));
 
     /// <summary>Returns the new map without the specified hash (if found) or returns the same map otherwise</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6436,16 +9363,15 @@ public static class ImHashMap
         return entryToRemove == null ? map : map.RemoveEntry(entryToRemove);
     }
 
-    // todo: @perf minimize virtual calls
-    // todo: @perf or rather what if I move a static method inside the map and override it in VEntry or KVEntry to speedup it for 1 item map, at least
-    /// <summary>Returns the new map without the specified hash and key (if found) or returns the same map otherwise</summary>
+    /// <summary>Returns the new map without the specified hash and key under <paramref name="eq"/> (if found) or returns the same map otherwise.</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static ImHashMap<K, V> Remove<K, V>(this ImHashMap<K, V> map, int hash, K key)
+    public static ImHashMap<K, V> Remove<K, V, TEq>(this ImHashMap<K, V> map, int hash, K key, TEq eq)
+        where TEq : struct, IEq<K>
     {
         var entryToRemove = map.GetEntryOrNull(hash);
         if (entryToRemove != null)
         {
-            var removed = entryToRemove.RemovedOrNullWithTheSameHash(key);
+            var removed = RemovedOrNullSameHash(entryToRemove, key, eq);
             if (removed == entryToRemove)
                 return map.RemoveEntry(entryToRemove);
             if (removed != null)
@@ -6454,10 +9380,31 @@ public static class ImHashMap
         return map;
     }
 
+    /// <summary>Returns the new map without the specified key under <paramref name="eq"/> (if found) or returns the same map otherwise.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> Remove<K, V, TEq>(this ImHashMap<K, V> map, K key, TEq eq)
+        where TEq : struct, IEq<K> =>
+        map == ImHashMap<K, V>.Empty ? map : map.Remove(eq.GetHashCode(key), key, eq);
+
+    /// <summary>Returns the new map without the specified hash and key (if found) or returns the same map otherwise</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> Remove<K, V>(this ImHashMap<K, V> map, int hash, K key) =>
+        map.Remove(hash, key, default(DefaultEq<K>));
+
     /// <summary>Returns the new map without the specified hash and key (if found) or returns the same map otherwise</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static ImHashMap<K, V> Remove<K, V>(this ImHashMap<K, V> map, K key) =>
-        map == ImHashMap<K, V>.Empty ? map : map.Remove(key.GetHashCode(), key); // it make sense to have the empty map condition here to prevent the probably costly `GetHashCode()` for the empty map.
+        map == ImHashMap<K, V>.Empty ? map : map.Remove(key.GetHashCode(), key, default(DefaultEq<K>));
+
+    /// <summary>Returns the new map without the specified hash and key comparing by reference (if found) or returns the same map otherwise.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> RemoveByReferenceEquals<K, V>(this ImHashMap<K, V> map, int hash, K key) where K : class =>
+        map.Remove(hash, key, default(ObjectRefEq<K>));
+
+    /// <summary>Returns the new map without the specified key comparing by reference (if found) or returns the same map otherwise.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ImHashMap<K, V> RemoveByReferenceEquals<K, V>(this ImHashMap<K, V> map, K key) where K : class =>
+        map == ImHashMap<K, V>.Empty ? map : map.Remove(key.GetHashCode(), key, default(ObjectRefEq<K>));
 }
 
 /// <summary>
@@ -6502,13 +9449,25 @@ public static class PartitionedHashMap
         return p != null && p.GetEntryOrNull(hash) is VEntry<V> kv ? kv.Value : default;
     }
 
-    /// <summary>Lookup for the value by the key and its hash, returns the default `V` if not found.</summary>
+    /// <summary>Lookup for the value by hash and key under <paramref name="eq"/>, returns <see langword="default"/> if not found.</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static V GetValueOrDefault<K, V>(this ImHashMap<K, V>[] parts, int hash, K key, int partHashMask = PARTITION_HASH_MASK)
+    public static V GetValueOrDefault<K, V, TEq>(this ImHashMap<K, V>[] parts, int hash, K key, TEq eq, int partHashMask = PARTITION_HASH_MASK)
+        where TEq : struct, IEq<K>
     {
         var p = parts[hash & partHashMask];
-        return p != null ? p.GetValueOrDefault(hash, key) : default;
+        return p != null ? p.GetValueOrDefault(hash, key, eq) : default;
     }
+
+    /// <summary>Lookup for the value by key under <paramref name="eq"/>, returns <see langword="default"/> if not found.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static V GetValueOrDefault<K, V, TEq>(this ImHashMap<K, V>[] parts, K key, TEq eq, int partHashMask = PARTITION_HASH_MASK)
+        where TEq : struct, IEq<K> =>
+        parts.GetValueOrDefault(eq.GetHashCode(key), key, eq, partHashMask);
+
+    /// <summary>Lookup for the value by the key and its hash, returns the default `V` if not found.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static V GetValueOrDefault<K, V>(this ImHashMap<K, V>[] parts, int hash, K key, int partHashMask = PARTITION_HASH_MASK) =>
+        parts.GetValueOrDefault(hash, key, default(DefaultEq<K>), partHashMask);
 
     /// <summary>Lookup for the value by the key and its hash, returns the default `V` if not found.</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6542,16 +9501,28 @@ public static class PartitionedHashMap
         return false;
     }
 
-    /// <summary>Lookup for the value by the key and the hash, returns the `true` and the found value or the `false`</summary>
+    /// <summary>Lookup for the value by hash and key under <paramref name="eq"/>.</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static bool TryFind<K, V>(this ImHashMap<K, V>[] parts, int hash, K key, out V value, int partHashMask = PARTITION_HASH_MASK)
+    public static bool TryFind<K, V, TEq>(this ImHashMap<K, V>[] parts, int hash, K key, out V value, TEq eq, int partHashMask = PARTITION_HASH_MASK)
+        where TEq : struct, IEq<K>
     {
         var p = parts[hash & partHashMask];
         if (p != null)
-            return p.TryFind(hash, key, out value);
+            return p.TryFind(hash, key, out value, eq);
         value = default;
         return false;
     }
+
+    /// <summary>Lookup for the value by key under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static bool TryFind<K, V, TEq>(this ImHashMap<K, V>[] parts, K key, out V value, TEq eq, int partHashMask = PARTITION_HASH_MASK)
+        where TEq : struct, IEq<K> =>
+        parts.TryFind(eq.GetHashCode(key), key, out value, eq, partHashMask);
+
+    /// <summary>Lookup for the value by the key and the hash, returns the `true` and the found value or the `false`</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static bool TryFind<K, V>(this ImHashMap<K, V>[] parts, int hash, K key, out V value, int partHashMask = PARTITION_HASH_MASK) =>
+        parts.TryFind(hash, key, out value, default(DefaultEq<K>), partHashMask);
 
     /// <summary>Lookup for the value by the key and the hash, returns the `true` and the found value or the `false`</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6591,23 +9562,36 @@ public static class PartitionedHashMap
     private static void RefAddOrUpdatePart<V>(ref ImHashMap<int, V> part, int hash, V value) =>
         Ref.Swap(ref part, hash, value, (x, h, v) => x.AddOrUpdate(h, v));
 
-    /// <summary>Returns the SAME partitioned maps array instance but with the NEW added or updated partition</summary>
+    /// <summary>Adds or updates the partition entry under <paramref name="eq"/>.</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static void AddOrUpdate<K, V>(this ImHashMap<K, V>[] parts, int hash, K key, V value, int partHashMask = PARTITION_HASH_MASK)
+    public static void AddOrUpdate<K, V, TEq>(this ImHashMap<K, V>[] parts, int hash, K key, V value, TEq eq, int partHashMask = PARTITION_HASH_MASK)
+        where TEq : struct, IEq<K>
     {
         ref var part = ref parts[hash & partHashMask];
         var p = part;
-        if (Interlocked.CompareExchange(ref part, p.AddOrUpdate(hash, key, value), p) != p)
-            RefAddOrUpdatePart(ref part, hash, key, value);
+        if (Interlocked.CompareExchange(ref part, p.AddOrUpdate(hash, key, value, eq), p) != p)
+            RefAddOrUpdatePart(ref part, hash, key, value, eq);
     }
+
+    /// <summary>Adds or updates the partition entry under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static void AddOrUpdate<K, V, TEq>(this ImHashMap<K, V>[] parts, K key, V value, TEq eq, int partHashMask = PARTITION_HASH_MASK)
+        where TEq : struct, IEq<K> =>
+        parts.AddOrUpdate(eq.GetHashCode(key), key, value, eq, partHashMask);
+
+    private static void RefAddOrUpdatePart<K, V, TEq>(ref ImHashMap<K, V> part, int hash, K key, V value, TEq eq)
+        where TEq : struct, IEq<K> =>
+        Ref.Swap(ref part, hash, key, value, eq, static (x, h, k, v, e) => x.AddOrUpdate(h, k, v, e));
+
+    /// <summary>Returns the SAME partitioned maps array instance but with the NEW added or updated partition</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static void AddOrUpdate<K, V>(this ImHashMap<K, V>[] parts, int hash, K key, V value, int partHashMask = PARTITION_HASH_MASK) =>
+        parts.AddOrUpdate(hash, key, value, default(DefaultEq<K>), partHashMask);
 
     /// <summary>Returns the SAME partitioned maps array instance but with the NEW added or updated partition</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static void AddOrUpdate<K, V>(this ImHashMap<K, V>[] parts, K key, V value, int partHashMask = PARTITION_HASH_MASK) =>
-        parts.AddOrUpdate(key.GetHashCode(), key, value, partHashMask);
-
-    private static void RefAddOrUpdatePart<K, V>(ref ImHashMap<K, V> part, int hash, K key, V value) =>
-        Ref.Swap(ref part, hash, key, value, (x, h, k, v) => x.AddOrUpdate(h, k, v));
+        parts.AddOrUpdate(key.GetHashCode(), key, value, default(DefaultEq<K>), partHashMask);
 
     /// <summary>Returns the SAME partitioned maps array instance but with the NEW added or updated partition</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6632,7 +9616,7 @@ public static class PartitionedHashMap
     /// <summary>Returns the SAME partitioned maps array instance but with the NEW added or updated partition</summary>
     [MethodImpl((MethodImplOptions)256)]
     public static void AddOrUpdate<K, V>(this ImHashMap<K, V>[] parts, K key, V value, Update<K, V> update, int partHashMask = PARTITION_HASH_MASK) =>
-        parts.AddOrUpdate(key.GetHashCode(), key, value, update);
+        parts.AddOrUpdate(key.GetHashCode(), key, value, update, partHashMask);
 
     /// <summary>Returns the SAME partitioned maps array instance but with the NEW added or the same kept partition</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6645,20 +9629,38 @@ public static class PartitionedHashMap
     }
 
     private static void RefAddOrKeepPart<V>(ref ImHashMap<int, V> part, int hash, V value) =>
-        Ref.Swap(ref part, hash, value, (x, h, v) => x.AddOrUpdate(h, v));
+        Ref.Swap(ref part, hash, value, (x, h, v) => x.AddOrKeep(h, v));
 
-    /// <summary>Returns the SAME partitioned maps array instance but with the NEW added or the same kept partition</summary>
+    /// <summary>Adds or keeps the partition entry under <paramref name="eq"/>.</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public static void AddOrKeep<K, V>(this ImHashMap<K, V>[] parts, int hash, K key, V value, int partHashMask = PARTITION_HASH_MASK)
+    public static void AddOrKeep<K, V, TEq>(this ImHashMap<K, V>[] parts, int hash, K key, V value, TEq eq, int partHashMask = PARTITION_HASH_MASK)
+        where TEq : struct, IEq<K>
     {
         ref var part = ref parts[hash & partHashMask];
         var p = part;
-        if (Interlocked.CompareExchange(ref part, p.AddOrKeep(hash, key, value), p) != p)
-            RefAddOrKeepPart(ref part, hash, key, value);
+        if (Interlocked.CompareExchange(ref part, p.AddOrKeep(hash, key, value, eq), p) != p)
+            RefAddOrKeepPart(ref part, hash, key, value, eq);
     }
 
-    private static void RefAddOrKeepPart<K, V>(ref ImHashMap<K, V> part, int hash, K key, V value) =>
-        Ref.Swap(ref part, hash, key, value, (x, h, k, v) => x.AddOrUpdate(h, k, v));
+    /// <summary>Adds or keeps the partition entry under <paramref name="eq"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static void AddOrKeep<K, V, TEq>(this ImHashMap<K, V>[] parts, K key, V value, TEq eq, int partHashMask = PARTITION_HASH_MASK)
+        where TEq : struct, IEq<K> =>
+        parts.AddOrKeep(eq.GetHashCode(key), key, value, eq, partHashMask);
+
+    private static void RefAddOrKeepPart<K, V, TEq>(ref ImHashMap<K, V> part, int hash, K key, V value, TEq eq)
+        where TEq : struct, IEq<K> =>
+        Ref.Swap(ref part, hash, key, value, eq, static (x, h, k, v, e) => x.AddOrKeep(h, k, v, e));
+
+    /// <summary>Returns the SAME partitioned maps array instance but with the NEW added or the same kept partition</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static void AddOrKeep<K, V>(this ImHashMap<K, V>[] parts, int hash, K key, V value, int partHashMask = PARTITION_HASH_MASK) =>
+        parts.AddOrKeep(hash, key, value, default(DefaultEq<K>), partHashMask);
+
+    /// <summary>Returns the SAME partitioned maps array instance but with the NEW added or the same kept partition</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static void AddOrKeep<K, V>(this ImHashMap<K, V>[] parts, K key, V value, int partHashMask = PARTITION_HASH_MASK) =>
+        parts.AddOrKeep(key.GetHashCode(), key, value, default(DefaultEq<K>), partHashMask);
 
     /// <summary>Updates the map with the new value if the hash is found otherwise returns the same unchanged map.</summary>
     [MethodImpl((MethodImplOptions)256)]
@@ -6829,950 +9831,1906 @@ public static class PartitionedHashMap
         }
         return state;
     }
-}
-
-/// <summary>Configuration and the tools for the SmallMap and friends</summary>
-public static class HSmallMap
-{
-    internal const byte MinFreeCapacityShift = 3; // e.g. for the capacity 16: 16 >> 3 => 2, 12.5% of the free hash slots (it does not mean the entries free slot)
-    internal const byte MinCapacityBits = 3; // 1 << 3 == 8
-
-    /// <summary>Upper hash bits spent on storing the probes, e.g. 5 bits mean 31 probes max.</summary>
-    public const byte MaxProbeBits = 5;
-    internal const byte MaxProbeCount = (1 << MaxProbeBits) - 1;
-    internal const byte ProbeCountShift = 32 - MaxProbeBits;
-    internal const int HashAndIndexMask = ~(MaxProbeCount << ProbeCountShift);
-    internal const int HashAndIndexMaskWithIndex = HashAndIndexMask | MaxProbeCount;
-
-    /// <summary>Creates the map with the <see cref="SingleArrayEntries{K, V, TEq}"/> storage</summary>
-    [MethodImpl((MethodImplOptions)256)]
-    public static HSmallMap<K, V, TEq, HSmallMap.SingleArrayEntries<K, V, TEq>> New<K, V, TEq>(byte capacityBitShift = 0)
-        where TEq : struct, IEq<K> =>
-        new HSmallMap<K, V, TEq, HSmallMap.SingleArrayEntries<K, V, TEq>>(capacityBitShift);
-
-    /// <summary>Creates the map with the <see cref="ChunkedArrayEntries{K, V, TEq}"/> storage</summary>
-    [MethodImpl((MethodImplOptions)256)]
-    public static HSmallMap<K, V, TEq, HSmallMap.ChunkedArrayEntries<K, V, TEq>> NewChunked<K, V, TEq>(byte capacityBitShift = 0)
-        where TEq : struct, IEq<K> =>
-        new HSmallMap<K, V, TEq, HSmallMap.ChunkedArrayEntries<K, V, TEq>>(capacityBitShift);
-
-    /// <summary>Holds a single entry consisting of key and value. 
-    /// Value may be set or changed but the key is set in stone (by construction).</summary>
-    [DebuggerDisplay("{Key.ToString()}->{Value}")]
-    public struct Entry<K, V>
+    /// <summary>Do something for each entry passing <paramref name="state"/> by ref.</summary>
+    public static void ForEach<K, V, S>(this ImHashMap<K, V>[] parts, ref S state, ItemRefStateAction<ImHashMapEntry<K, V>, S> handler, MapParentStack parents = null)
     {
-        /// <summary>The readonly key</summary>
-        public readonly K Key;
-        /// <summary>The mutable value</summary>
-        public V Value;
-        /// <summary>Construct with the key and default value</summary>
-        public Entry(K key) => Key = key;
-        /// <summary>Construct with the key and value</summary>
-        public Entry(K key, V value)
+        if (parents == null)
+            parents = new MapParentStack();
+        foreach (var map in parts)
         {
-            Key = key;
-            Value = value;
-        }
-    }
-
-    /// <summary>Converts the packed hashes and entries into the human readable info for debugging visualization</summary>
-    public static DebugHashItem<K, V>[] Explain<K, V, TEq, TEntries>(this HSmallMap<K, V, TEq, TEntries> map)
-        where TEq : struct, IEq<K>
-        where TEntries : struct, IEntries<K, V, TEq>
-    {
-        var hashes = map.PackedHashesAndIndexes;
-        var capacity = map.Capacity;
-        var indexMask = capacity - 1;
-
-        var items = new DebugHashItem<K, V>[hashes.Length];
-        for (var i = 0; i < hashes.Length; i++)
-        {
-            var h = hashes[i];
-            if (h == 0)
+            if (map == ImHashMap<K, V>.Empty)
                 continue;
-
-            var probe = h >>> ProbeCountShift;
-            var hashIndex = ((capacity + i) - (probe - 1)) & indexMask;
-
-            var hash = (h & HashAndIndexMask & ~indexMask) | hashIndex;
-            var entryIndex = h & indexMask;
-
-            ref var e = ref map.Entries.GetSurePresentEntryRef(entryIndex);
-            var kh = default(TEq).GetHashCode(e.Key) & HashAndIndexMask;
-            var heq = kh == hash;
-            items[i] = new DebugHashItem<K, V> { Probe = probe, Hash = toB(hash), Index = entryIndex, HEq = heq };
-        }
-        return items;
-
-        // binary representation of the `int`
-        static string toB(int x) => Convert.ToString(x, 2).PadLeft(32, '0');
-    }
-
-    [MethodImpl((MethodImplOptions)256)]
-#if NET7_0_OR_GREATER
-    internal static ref int GetItemRef(ref int start, int distance) => ref Unsafe.Add(ref start, distance);
-#else
-    internal static ref int GetItemRef(ref int[] start, int distance) => ref start[distance];
-#endif
-
-    [MethodImpl((MethodImplOptions)256)]
-#if NET7_0_OR_GREATER
-    internal static int GetItem(ref int start, int distance) => Unsafe.Add(ref start, distance);
-#else
-    internal static int GetItem(ref int[] start, int distance) => start[distance];
-#endif
-
-    /// <summary>Uses Fibonacci hashing by multiplying the integer on the factor derived from the GoldenRatio</summary>
-    public struct GoldenIntEq : IEq<int>
-    {
-        /// <summary>2^32 / phi for the Fibonacci hashing, where phi is the golden ratio ~1.61803</summary>
-        public const uint GoldenRatio32 = 2654435769;
-
-        /// <inheritdoc />
-        [MethodImpl((MethodImplOptions)256)]
-        public int GetTombstone() => int.MinValue;
-
-        /// <inheritdoc />
-        [MethodImpl((MethodImplOptions)256)]
-        public bool Equals(int x, int y) => x == y;
-
-        /// <inheritdoc />
-        [MethodImpl((MethodImplOptions)256)]
-        public int GetHashCode(int key) => (int)(key * GoldenRatio32) >>> MaxProbeBits;
-    }
-
-    // todo: @improve can we move the Entry into the type parameter to configure and possibly save the memory e.g. for the sets? 
-    /// <summary>Abstraction to configure your own entries data structure. Check the derived types for the examples</summary>
-    public interface IEntries<K, V, TEq> where TEq : IEq<K>
-    {
-        /// <summary>Initializes the entries storage to the specified capacity via the number of <paramref name="capacityBitShift"/> bits in the capacity</summary>
-        void Init(byte capacityBitShift);
-
-        /// <summary>Returns the actual number of the stored entries</summary>
-        int GetCount();
-
-        /// <summary>Returns the reference to entry by its index, index should map to the present/non-removed entry</summary>
-        ref Entry<K, V> GetSurePresentEntryRef(int index);
-
-        /// <summary>Adds the entry with the key at the "end" of entries so the order of addition is preserved.</summary>
-        ref V AppendEntryAndGetValueRef(K key);
-
-        /// <summary>Marks the entry as removed `TEq.GetTombstone` or removes it and frees the memory if possible.</summary>
-        void SetTombstoneOrRemoveSurePresentEntry(int index);
-    }
-
-    internal const int MinEntriesCapacity = 2;
-
-    /// <summary>Stores the entries in a single dynamically reallocated array</summary>
-    public struct SingleArrayEntries<K, V, TEq> : IEntries<K, V, TEq> where TEq : struct, IEq<K>
-    {
-        int _entryCount;
-        internal Entry<K, V>[] _entries;
-
-        /// <inheritdoc/>
-        public void Init(byte capacityBitShift) =>
-            _entries = new Entry<K, V>[1 << capacityBitShift];
-
-        /// <inheritdoc/>
-        [MethodImpl((MethodImplOptions)256)]
-        public int GetCount() => _entryCount;
-
-        /// <inheritdoc/>
-        [MethodImpl((MethodImplOptions)256)]
-        public ref Entry<K, V> GetSurePresentEntryRef(int index)
-        {
-#if NET7_0_OR_GREATER
-            return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_entries), index);
-#else
-            return ref _entries[index];
-#endif
-        }
-
-        /// <inheritdoc/>
-        [MethodImpl((MethodImplOptions)256)]
-        public ref V AppendEntryAndGetValueRef(K key)
-        {
-            var index = _entryCount;
-            if (index == 0)
-                _entries = new Entry<K, V>[MinEntriesCapacity];
-            else if (index == _entries.Length)
-            {
-#if DEBUG
-                Debug.WriteLine($"[AllocateEntries] Resize entries: {index} -> {index << 1}");
-#endif
-                Array.Resize(ref _entries, index << 1);
-            }
-#if NET7_0_OR_GREATER
-            ref var e = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_entries), index);
-#else
-            ref var e = ref _entries[index];
-#endif
-            ++_entryCount;
-            e = new(key);
-            return ref e.Value;
-        }
-
-        /// <summary>Tombstones the entry key</summary>
-        [MethodImpl((MethodImplOptions)256)]
-        public void SetTombstoneOrRemoveSurePresentEntry(int index)
-        {
-            GetSurePresentEntryRef(index) = new(default(TEq).GetTombstone());
-            --_entryCount;
+            map.ForEach(ref state, handler, parents);
         }
     }
-
-    // todo: @improve make it configurable
-    /// <summary>The capacity of chunk in bits for <see cref="ChunkedArrayEntries{K, V, TEq}"/></summary>
-    public const byte ChunkCapacityBitShift = 8; // 8 bits == 256
-    internal const int ChunkCapacity = 1 << ChunkCapacityBitShift;
-    // 0b11111111 == 255, so the mask for the capacity is 255
-    internal const int ChunkCapacityMask = ChunkCapacity - 1;
-
-    // todo: @perf recently (07-2025) a similar data structure was presented on BestSoftwareConference and 
-    // has name Xar (extendible growable array with the stable references). 
-    // I can implement O(1) random access by precalculating starting offsets of each chunk then using SIMD to compare the input index against offsets,
-    // e.g. `var offsets = Vector256.Create<ushort>(16, 16+32, 16+32+64, 16+32+64+128,...); 
-    // var matches = Vector256.ExtractMostSignificantBits(Vector256.Greater(Vector256.Create(Index), offsets));
-    // var chunkIndex = BitOperations.TrailingZeroCount(matches);`
-    /// <summary>The array of array buckets, where bucket is the fixed size. 
-    /// It enables adding the new bucket without for the new entries without reallocating the existing data.
-    /// It may allow to drop the empty bucket as well, reclaiming the memory after remove.
-    /// The structure is similar to Hashed Array Tree (HAT)</summary>
-    public struct ChunkedArrayEntries<K, V, TEq> : IEntries<K, V, TEq> where TEq : struct, IEq<K>
-    {
-        int _entryCount;
-        Entry<K, V>[][] _entries;
-        /// <inheritdoc/>
-        public void Init(byte capacityBitShift) =>
-            _entries = new[] { new Entry<K, V>[(1 << capacityBitShift) & ChunkCapacityMask] };
-
-        /// <inheritdoc/>
-        [MethodImpl((MethodImplOptions)256)]
-        public int GetCount() => _entryCount;
-
-        /// <inheritdoc/>
-        [MethodImpl((MethodImplOptions)256)]
-        public ref Entry<K, V> GetSurePresentEntryRef(int index)
-        {
-#if NET7_0_OR_GREATER
-            ref var entries = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_entries), index >>> ChunkCapacityBitShift);
-            return ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(entries), index & ChunkCapacityMask);
-#else
-            return ref _entries[index >>> ChunkCapacityBitShift][index & ChunkCapacityMask];
-#endif
-        }
-
-        /// <inheritdoc/>
-        public ref V AppendEntryAndGetValueRef(K key)
-        {
-            var index = _entryCount++;
-            var bucketIndex = index >>> ChunkCapacityBitShift;
-            if (bucketIndex == 0) // small count of element fit into a single array
-            {
-                if (index != 0)
-                {
-#if NET7_0_OR_GREATER
-                    ref var bucket = ref MemoryMarshal.GetArrayDataReference(_entries);
-#else
-                    ref var bucket = ref _entries[0];
-#endif
-                    if (index == bucket.Length)
-                        Array.Resize(ref bucket, index << 1);
-
-#if NET7_0_OR_GREATER
-                    ref var e = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bucket), index);
-#else
-                    ref var e = ref bucket[index];
-#endif
-                    e = new(key);
-                    return ref e.Value;
-                }
-                {
-                    var bucket = new Entry<K, V>[MinEntriesCapacity];
-                    _entries = new[] { bucket };
-#if NET7_0_OR_GREATER
-                    ref var e = ref MemoryMarshal.GetArrayDataReference(bucket);
-#else
-                    ref var e = ref bucket[0];
-#endif
-                    e = new(key);
-                    return ref e.Value;
-                }
-            }
-
-            if ((index & ChunkCapacityMask) != 0)
-            {
-                ref var e = ref GetSurePresentEntryRef(index);
-                e = new(key);
-                return ref e.Value;
-            }
-            {
-                if (bucketIndex == _entries.Length)
-                    Array.Resize(ref _entries, bucketIndex << 1);
-#if NET7_0_OR_GREATER
-                ref var bucket = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_entries), bucketIndex);
-#else
-                ref var bucket = ref _entries[bucketIndex];
-#endif
-                bucket = new Entry<K, V>[ChunkCapacity];
-#if NET7_0_OR_GREATER
-                ref var e = ref MemoryMarshal.GetArrayDataReference(bucket);
-#else
-                ref var e = ref bucket[0];
-#endif
-                e = new(key);
-                return ref e.Value;
-            }
-        }
-
-        /// <summary>Tombstones the entry key</summary>
-        [MethodImpl((MethodImplOptions)256)]
-        public void SetTombstoneOrRemoveSurePresentEntry(int index)
-        {
-            GetSurePresentEntryRef(index) = new(default(TEq).GetTombstone()); // this actually resets the value as well
-            --_entryCount;
-            // todo: @perf we may try to free the chunk if it is empty
-        }
-    }
-
-#if DEBUG
-    internal struct ProbesTracker
-    {
-        internal int MaxProbes;
-        internal int[] Probes;
-
-        // will output something like
-        // [Add] Probes abs max = 10, curr max = 6, all = [1: 180, 2: 103, 3: 59, 4: 23, 5: 3, 6: 1]; first 4 probes are 365 out of 369
-        internal void DebugOutputProbes(string label)
-        {
-            Probes ??= new int[1];
-            Debug.Write($"[{label}] Probes abs max={MaxProbes}, curr max={Probes.Length}, all=[");
-            var first4probes = 0;
-            var allProbes = 0;
-            for (var i = 0; i < Probes.Length; i++)
-            {
-                var p = Probes[i];
-                Debug.Write($"{(i == 0 ? "" : ", ")}{i + 1}: {p}");
-                if (i < 4)
-                    first4probes += p;
-                allProbes += p;
-            }
-            Debug.WriteLine($"]; first 4 probes are {first4probes} out of {allProbes}");
-        }
-
-        internal void DebugCollectAndOutputProbes(int probes, [CallerMemberName] string label = "")
-        {
-            Probes ??= new int[1];
-            if (probes > Probes.Length)
-            {
-                if (probes > MaxProbes)
-                    MaxProbes = probes;
-                Array.Resize(ref Probes, probes);
-                Probes[probes - 1] = 1;
-                DebugOutputProbes(label);
-            }
-            else
-                ++Probes[probes - 1];
-        }
-
-        internal void DebugReCollectAndOutputProbes(int[] packedHashes, [CallerMemberName] string label = "")
-        {
-            var newProbes = new int[1];
-            foreach (var h in packedHashes)
-            {
-                if (h == 0) continue;
-                var p = h >>> ProbeCountShift;
-                if (p > MaxProbes)
-                    MaxProbes = p;
-                if (p > newProbes.Length)
-                    Array.Resize(ref newProbes, p);
-                ++newProbes[p - 1];
-            }
-            Probes = newProbes;
-            DebugOutputProbes(label);
-        }
-
-        internal void RemoveProbes(int probes)
-        {
-            Probes ??= new int[1];
-            ref var p = ref Probes[probes - 1];
-            --p;
-            if (p == 0 && probes == Probes.Length)
-            {
-                Array.Resize(ref Probes, probes - 1);
-                if (MaxProbes == probes)
-                    --MaxProbes;
-            }
-        }
-    }
-#endif
-#pragma warning disable CS1591 // Missing XML comment for publicly visible type or member
-    public struct DebugHashItem<K, V>
-    {
-        public int Probe;
-        public string Hash;
-        public int Index;
-        public bool IsEmpty => Probe == 0;
-        public bool HEq;
-
-        public override string ToString() => IsEmpty ? "empty" : $"{Probe}|{Hash}|{Index}";
-    }
-
-    public class DebugProxy<K, V, TEq, TEntries>
-        where TEq : struct, IEq<K>
-        where TEntries : struct, IEntries<K, V, TEq>
-    {
-        private readonly HSmallMap<K, V, TEq, TEntries> _map;
-        internal DebugProxy(HSmallMap<K, V, TEq, TEntries> map) => _map = map;
-        public DebugHashItem<K, V>[] PackedHashes => _map.Explain();
-        public TEntries Entries => _map.Entries;
-    }
-#pragma warning restore CS1591 // Missing XML comment for publicly visible type or member
 }
 
-// todo: @improve ? how/where to add SIMD to improve CPU utilization but not losing perf for smaller sizes
-// todo: @perf In case of using RefEq it might be faster for the small map to lookup by comparing entry key instead of reaching for hash
-// todo: @perf We may additionally implement the Enumerator for the Entries or just expose the array for the SingleArrayEntries to allow fastest iteration without checks for Removed! entries (if you have knowledge the nothing is removed ever).
-// todo: @perf ...related to the Enumerator above, another option is to expose GetIncludingRemovedEntriesEnumerator() on the map itself
+#endregion
+
+#region SmallMap
+
+/// <summary>Type-level token passed to generic methods to infer type parameters without runtime cost.</summary>
+public readonly struct Pass<T>
+{
+    /// <summary>Default token instance.</summary>
+    public static readonly Pass<T> It = default;
+}
+
+/// <summary>Type-level token for 2 generic parameters.</summary>
+public readonly struct Pass<T1, T2>
+{
+    /// <summary>Default token instance.</summary>
+    public static readonly Pass<T1, T2> It = default;
+}
+
+/// <summary>Type-level token for 3 generic parameters.</summary>
+public readonly struct Pass<T1, T2, T3>
+{
+    /// <summary>Default token instance.</summary>
+    public static readonly Pass<T1, T2, T3> It = default;
+}
 
 /// <summary>
-/// Fast and less-allocating hash map without thread safety nets. Please measure it in your own use case before use.
-/// It is configurable in regard of hash calculation/equality via `TEq` type parameter and 
-/// in regard of key-value storage via `TEntries` type parameter.
-/// 
-/// Details:
-/// - Implemented as a struct so that the empty/default map does not allocate on heap
-/// - Hashes and key-values are the separate collections enabling better cash locality and faster performance (data-oriented design)
-/// - No SIMD for now to avoid complexity and costs for the smaller maps, so the map is more fit for the smaller sizes.
-/// - Provides the "stable" enumeration of the entries in the added order
-/// - The TryRemove method removes the hash but replaces the key-value entry with the tombstone key and the default value.
-/// For instance, for the `RefEq` the tombstone is <see langword="null"/>. You may redefine it in the `IEq{K}.GetTombstone()` implementation.
-/// 
+/// Unified hybrid stack+heap Robin-Hood hash map with compact 32-bit metadata slots (5 probe bits + 27 hash/index bits),
+/// SIMD-accelerated inline stack lookup on .NET 8+, stable heap entry references via <see cref="Grr{T}"/> by default,
+/// and pluggable <see cref="SingleBackingArray{T}"/> storage for maximum random-access throughput.
 /// </summary>
-[DebuggerTypeProxy(typeof(HSmallMap.DebugProxy<,,,>))]
-[DebuggerDisplay("Count={Count}")]
-public struct HSmallMap<K, V, TEq, TEntries> : IReadOnlyCollection<HSmallMap.Entry<K, V>>
-    where TEq : struct, IEq<K>
-    where TEntries : struct, HSmallMap.IEntries<K, V, TEq>
+public static class SmallMap
 {
-#if DEBUG
-    HSmallMap.ProbesTracker _dbg;
-#endif
-    private int _indexMask;
+    /// <summary>Minimum metadata table capacity (power of two).</summary>
+    public const int MinCapacity = 16;
 
-    // The _packedHashesAndIndexes elements are of `Int32` with the bits split as following:
-    // 00010|000...110|01101
-    // |     |         |- The index into the _entries structure, 0-based. The index bit count (indexMask) is the hashes capacity - 1.
-    // |     |         | This part of the erased hash is used to get the ideal index into the hashes array, so later this part of hash may be restored from the hash index and its probes.
-    // |     |- The remaining middle bits of the original hash
-    // |- 5 (MaxProbeBits) high bits of the Probe count, with the minimal value of b00001 indicating the non-empty slot.
-    private int[] _packedHashesAndIndexes;
+    /// <summary>Free-capacity shift (2 => 25% free slots / 75% max load factor).</summary>
+    internal const int MinFreeCapacityShift = 2;
 
-#pragma warning disable IDE0044 // it tries to make the _entries readonly but they should stay modifiable to prevent its defensive struct copying  
-#pragma warning disable CS0649 // Field is never assigned to, and will always have its default value
-    private TEntries _entries;
-#pragma warning restore CS0649
-#pragma warning restore IDE0044
+    /// <summary>Upper 5 bits store probe count 1..31 (0 = empty, 31 = saturated).</summary>
+    public const int ProbeBits = 5;
+    internal const int MaxProbeCount = (1 << ProbeBits) - 1; // 31
+    internal const int ProbeShift = 32 - ProbeBits;          // 27
+    internal const int ProbeOne = 1 << ProbeShift;           // 0x0800_0000
+    internal const uint MaxProbeShiftedU = (uint)MaxProbeCount << ProbeShift; // 0xF800_0000
+    internal const int ProbeMask = unchecked((int)MaxProbeShiftedU);
+    internal const int HashAndIndexMask = (1 << ProbeShift) - 1; // 0x07FF_FFFF
 
-    /// <summary>The capacity</summary>
-    public int Capacity => _indexMask + 1;
-
-    /// <summary>Access to the hashes and indexes</summary>
-    public int[] PackedHashesAndIndexes => _packedHashesAndIndexes;
-
-    /// <summary>Number of entries in the map</summary>
-    public int Count => _entries.GetCount();
-
-    /// <summary>Access to the key-value entries</summary>
-    public TEntries Entries => _entries;
-
-    /// <summary>Capacity calculates as `1 leftShift capacityBitShift`</summary>
-    public HSmallMap(byte capacityBitShift)
+    /// <summary>Entry contract for <see cref="SmallMap{K,TEntry,TEq,TStackCap,TStackHashes,TStackEntries,THeapEntries}"/>.</summary>
+    public interface IEntry<K>
     {
-        capacityBitShift = capacityBitShift < HSmallMap.MinCapacityBits ? HSmallMap.MinCapacityBits : capacityBitShift;
-        _indexMask = (1 << capacityBitShift) - 1;
-
-        // the overflow tail to the hashes is the size of log2N where N==capacityBitShift, 
-        // it is probably fine to have the check for the overflow of capacity because it will be mis-predicted only once at the end of loop (it even rarely for the lookup)
-        _packedHashesAndIndexes = new int[1 << capacityBitShift];
-        _entries.Init(capacityBitShift);
+        /// <summary>Entry key.</summary>
+        K Key { get; set; }
     }
 
-#if NET7_0_OR_GREATER
-    internal static readonly Vector256<int> InitialProbesVec = Vector256.Create(1, 2, 3, 4, 5, 6, 7, 8);
-    internal static readonly Vector256<int> VectorSizeVec = Vector256.Create(8);
-#endif
-
-    // todo: @wip @remove
-    /// <summary>Lookup for the key and get the associated value if the key is found</summary>
-    [MethodImpl((MethodImplOptions)256)]
-    public bool TryGetValue_SIMD(K key, out V value)
+    /// <summary>Key-only entry for <see cref="SmallSet4{K,TEq}"/> through <see cref="SmallSet64{K,TEq}"/>.</summary>
+    [DebuggerDisplay("{Key}")]
+    public struct Entry<K> : IEntry<K>
     {
-        if (_packedHashesAndIndexes != null)
-        {
-            var hash = default(TEq).GetHashCode(key);
-
-            var indexMask = _indexMask;
-            var hashMiddleMask = HSmallMap.HashAndIndexMask & ~indexMask;
-            var hashMiddle = hash & hashMiddleMask;
-            var hashIndex = hash & indexMask;
-
-#if NET7_0_OR_GREATER
-            if (Vector256.IsHardwareAccelerated)
-            {
-                var hashesAndIndexesVec = MemoryMarshal.Cast<int, Vector256<int>>(_packedHashesAndIndexes.AsSpan());
-
-                var vIndexMask = indexMask >> 3;
-                var vIndex = hashIndex >> 3;
-
-                // Adjust probes if starting index is not aligned to 8
-                // e.g. if hashIndex = 1 -> V(0, 1, 2, 3, 4, 5, 6, 7) to V(-1, 0, 1, 2, 3, 4, 5, 6)
-                var expectedProbeVec = Vector256.Subtract(InitialProbesVec, Vector256.Create(hashIndex & 7));
-
-                while (true)
-                {
-                    var hVec = hashesAndIndexesVec[vIndex++ & vIndexMask];
-
-                    // 1. Skip over hashes with the bigger and equal probes. The hashes with bigger probes overlapping from the earlier ideal positions
-                    var hProbeVec = Vector256.ShiftRightLogical(hVec, HSmallMap.ProbeCountShift);
-                    var probeDistanceVec = Vector256.Subtract(hProbeVec, expectedProbeVec);
-
-                    for (var i = 0; i < Vector256<int>.Count; i++)
-                    {
-                        var dist = probeDistanceVec.GetElement(i);
-                        if (dist == 0)
-                        {
-                            if ((hVec.GetElement(i) & hashMiddleMask) == hashMiddle)
-                            {
-                                ref var e = ref _entries.GetSurePresentEntryRef(hVec.GetElement(i) & indexMask);
-                                if (default(TEq).Equals(e.Key, key))
-                                {
-                                    value = e.Value;
-                                    return true;
-                                }
-                            }
-                        }
-                        else if (dist < 0)
-                        {
-                            value = default;
-                            return false;
-                        }
-                    }
-
-                    // e.g. V(-1, 0, 1, 2, 3, 4, 5, 6) + 8 -> V(7, 8, 9, 10, 11, 12, 13, 14)
-                    expectedProbeVec = Vector256.Add(expectedProbeVec, VectorSizeVec);
-                }
-            }
-#endif
-#if NET7_0_OR_GREATER
-            ref var hashesAndIndexes = ref MemoryMarshal.GetArrayDataReference(_packedHashesAndIndexes);
-#else
-            var hashesAndIndexes = _packedHashesAndIndexes;
-#endif
-
-            var h = HSmallMap.GetItem(ref hashesAndIndexes, hashIndex);
-
-            // 1. Skip over hashes with the bigger and equal probes. The hashes with bigger probes overlapping from the earlier ideal positions
-            var probe = 1;
-            while (true)
-            {
-                var probeDistance = (h >>> HSmallMap.ProbeCountShift) - probe;
-                if (probeDistance == 0)
-                {
-                    if ((h & hashMiddleMask) == hashMiddle)
-                    {
-                        ref var e = ref _entries.GetSurePresentEntryRef(h & indexMask);
-                        if (default(TEq).Equals(e.Key, key))
-                        {
-                            value = e.Value;
-                            return true;
-                        }
-                    }
-                }
-                else if (probeDistance < 0)
-                    break;
-
-                h = HSmallMap.GetItem(ref hashesAndIndexes, ++hashIndex & indexMask);
-                ++probe;
-            }
-        }
-
-        value = default;
-        return false;
+        /// <inheritdoc/>
+        public K Key { get; set; }
+        /// <summary>Creates a key-only entry.</summary>
+        public Entry(K key) => Key = key;
     }
 
-    /// <summary>Lookup for the key and get the associated value if the key is found</summary>
-    [MethodImpl((MethodImplOptions)256)]
-    public bool TryGetValue(K key, out V value)
+    /// <summary>Key-value entry for <see cref="SmallMap4{K,V,TEq}"/> through <see cref="SmallMap64{K,V,TEq}"/>.</summary>
+    [DebuggerDisplay("{Key} -> {Value}")]
+    public struct Entry<K, V> : IEntry<K>
     {
-        if (_packedHashesAndIndexes != null)
-        {
-            var hash = default(TEq).GetHashCode(key);
-
-            var indexMask = _indexMask;
-            var hashMiddleMask = HSmallMap.HashAndIndexMask & ~indexMask;
-            var hashMiddle = hash & hashMiddleMask;
-            var hashIndex = hash & indexMask;
-
-#if NET7_0_OR_GREATER
-            ref var hashesAndIndexes = ref MemoryMarshal.GetArrayDataReference(_packedHashesAndIndexes);
-#else
-            var hashesAndIndexes = _packedHashesAndIndexes;
-#endif
-
-            var h = HSmallMap.GetItem(ref hashesAndIndexes, hashIndex);
-
-            // 1. Skip over hashes with the bigger and equal probes. The hashes with bigger probes overlapping from the earlier ideal positions
-            var probe = 1;
-            while (true)
-            {
-                var probeDistance = (h >>> HSmallMap.ProbeCountShift) - probe;
-                if (probeDistance == 0)
-                {
-                    if ((h & hashMiddleMask) == hashMiddle)
-                    {
-                        ref var e = ref _entries.GetSurePresentEntryRef(h & indexMask);
-                        if (default(TEq).Equals(e.Key, key))
-                        {
-                            value = e.Value;
-                            return true;
-                        }
-                    }
-                }
-                else if (probeDistance < 0)
-                    break;
-
-                h = HSmallMap.GetItem(ref hashesAndIndexes, ++hashIndex & indexMask);
-                ++probe;
-            }
-        }
-
-        value = default;
-        return false;
+        /// <inheritdoc/>
+        public K Key { get; set; }
+        /// <summary>Mutable value associated with <see cref="Key"/>.</summary>
+        public V Value;
+        /// <summary>Creates an entry with default value.</summary>
+        public Entry(K key) => Key = key;
+        /// <summary>Creates an entry with key and value.</summary>
+        public Entry(K key, V value) { Key = key; Value = value; }
     }
 
-    /// <summary>Lookup for the key and get the associated value or the default value if the key is not found</summary>
-    [MethodImpl((MethodImplOptions)256)]
-    public V GetValueOrDefault(K key, V defaultValue = default) =>
-        TryGetValue(key, out var value) ? value : defaultValue;
-
-    /// <summary>Find and return the index of the `key` in the `TEntries`. If not found return `-1`.
-    /// Then you may use method `GetSurePresentValueRef` to access and modify the value in-place!
-    /// The approach differs from the `GetOrAddValueRef` because it does not add the new entry if the key is missing.</summary>
-    [MethodImpl((MethodImplOptions)256)]
-    public int GetEntryIndex(K key)
+    /// <summary>Core map operations independent of entry payload.</summary>
+    public interface IMap<K>
     {
-        if (_packedHashesAndIndexes != null)
-        {
-            var hash = default(TEq).GetHashCode(key);
+        /// <summary>Number of live entries.</summary>
+        int Count { get; }
+        /// <summary>Returns the internal entry index or -1 if absent.</summary>
+        int TryGetIndex(K key);
+        /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+        bool ContainsKey(K key);
+        /// <summary>Removes <paramref name="key"/> if present.</summary>
+        bool TryRemove(K key);
+        /// <summary>Clears all entries.</summary>
+        void Clear();
+    }
 
-            var indexMask = _indexMask;
-            var hashMiddleMask = HSmallMap.HashAndIndexMask & ~indexMask;
-            var hashMiddle = hash & hashMiddleMask;
-            var hashIndex = hash & indexMask;
-
-#if NET7_0_OR_GREATER
-            ref var hashesAndIndexes = ref MemoryMarshal.GetArrayDataReference(_packedHashesAndIndexes);
-#else
-            var hashesAndIndexes = _packedHashesAndIndexes;
+    /// <summary>Typed entry-ref map operations.</summary>
+    public interface IMap<K, TEntry> : IMap<K> where TEntry : struct, IEntry<K>
+    {
+        /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+        [UnscopedRef]
+        ref TEntry GetSurePresentEntryRef(int entryIndex);
+        /// <summary>Looks up <paramref name="key"/> and copies the entry if found.</summary>
+        bool TryGetEntry(K key, out TEntry entry);
+        /// <summary>Looks up <paramref name="key"/> and returns a ref to its entry (or null ref when <paramref name="found"/> is false).</summary>
+        [UnscopedRef]
+        ref TEntry TryGetEntryRef(K key, out bool found);
+#if NET6_0_OR_GREATER
+        /// <summary>Looks up <paramref name="key"/> and returns a ref to its entry or <see cref="Unsafe.NullRef{T}"/> if absent.</summary>
+        [UnscopedRef]
+        ref TEntry TryGetEntryRefOrNullRef(K key);
 #endif
+        /// <summary>Adds or finds <paramref name="key"/> and returns a ref to its entry.</summary>
+        [UnscopedRef]
+        ref TEntry AddOrGetEntryRef(K key, out bool found);
+        /// <summary>Appends a key known to be absent and returns a ref to its entry.</summary>
+        [UnscopedRef]
+        ref TEntry AddSureAbsentDefaultEntryAndGetRef(K key);
+    }
 
-            var h = HSmallMap.GetItem(ref hashesAndIndexes, hashIndex);
+    /// <summary>Creates a heap-only <see cref="SmallMap{K,V,TEq}"/> backed by stable-ref <see cref="Grr{T}"/> entries.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static SmallMap<K, V, TEq> New<K, V, TEq>(uint initialCapacity = 0)
+        where TEq : struct, IEq<K> =>
+        initialCapacity == 0 ? default : new SmallMap<K, V, TEq>(initialCapacity);
 
-            // 1. Skip over hashes with the bigger and equal probes. The hashes with bigger probes overlapping from the earlier ideal positions
-            var probes = 1;
-            while ((h >>> HSmallMap.ProbeCountShift) >= probes)
+    /// <summary>Creates a heap-only <see cref="SmallMapSingleArray{K,V,TEq}"/> backed by <see cref="SingleBackingArray{T}"/> entries.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static SmallMapSingleArray<K, V, TEq> NewSingleArray<K, V, TEq>(uint initialCapacity = 0)
+        where TEq : struct, IEq<K> =>
+        initialCapacity == 0 ? default : new SmallMapSingleArray<K, V, TEq>(initialCapacity);
+
+    /// <summary>Searches inline stack hashes (SIMD-accelerated on .NET 8+ for Stack4/Stack8/Stack16/Stack32/Stack64) and returns entry index or -1.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static int TryGetStackEntryIndex<K, TEntry, TEq, TCap, TStackHashes, TStackEntries>(
+        this ref TStackEntries entries, ref TStackHashes hashes, int count, K key, int hash,
+        Pass<TEq, TCap, TEntry> _ = default)
+        where TEntry : struct, IEntry<K>
+        where TEq : struct, IEq<K>
+        where TStackHashes : struct, IStack<int, TCap, TStackHashes>
+        where TStackEntries : struct, IStack<TEntry, TCap, TStackEntries>
+        where TCap : struct, ISize
+    {
+        if (count == 0)
+            return -1;
+
+        var cap = default(TCap).Size;
+        Debug.Assert(count <= cap);
+
+#if NET8_0_OR_GREATER
+        if (cap == 64 && Vector256.IsHardwareAccelerated)
+        {
+            ref var h0 = ref hashes.GetSurePresentRef(0);
+            var vHash = Vector256.Create(hash);
+            var lo = Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0), vHash))
+                   | (Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0, 8), vHash)) << 8)
+                   | (Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0, 16), vHash)) << 16)
+                   | (Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0, 24), vHash)) << 24);
+            if (count <= 32)
             {
-                // 2. For the equal probes check for equality the hash middle part, and update the entry if the keys are equal too 
-                if (((h >>> HSmallMap.ProbeCountShift) == probes) & ((h & hashMiddleMask) == hashMiddle))
+                lo &= ~0u >>> (32 - count);
+                while (lo != 0)
                 {
-                    ref var e = ref _entries.GetSurePresentEntryRef(h & indexMask);
-                    if (default(TEq).Equals(e.Key, key))
-                        return h & indexMask;
+                    var idx = BitOperations.TrailingZeroCount(lo);
+                    if (default(TEq).Equals(entries.GetSurePresentRef(idx).Key, key))
+                        return idx;
+                    lo &= lo - 1;
                 }
-
-                h = HSmallMap.GetItem(ref hashesAndIndexes, ++hashIndex & indexMask);
-                ++probes;
+                return -1;
             }
+            var hi = Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0, 32), vHash))
+                   | (Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0, 40), vHash)) << 8)
+                   | (Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0, 48), vHash)) << 16)
+                   | (Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0, 56), vHash)) << 24);
+            var matches = (ulong)lo | ((ulong)(hi & (~0u >>> (64 - count))) << 32);
+            while (matches != 0)
+            {
+                var idx = BitOperations.TrailingZeroCount(matches);
+                if (default(TEq).Equals(entries.GetSurePresentRef(idx).Key, key))
+                    return idx;
+                matches &= matches - 1;
+            }
+            return -1;
         }
+        if (cap == 32 && Vector256.IsHardwareAccelerated)
+        {
+            ref var h0 = ref hashes.GetSurePresentRef(0);
+            var vHash = Vector256.Create(hash);
+            var matches = Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0), vHash))
+                        | (Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0, 8), vHash)) << 8)
+                        | (Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0, 16), vHash)) << 16)
+                        | (Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0, 24), vHash)) << 24);
+            matches &= ~0u >>> (32 - count);
+            while (matches != 0)
+            {
+                var idx = BitOperations.TrailingZeroCount(matches);
+                if (default(TEq).Equals(entries.GetSurePresentRef(idx).Key, key))
+                    return idx;
+                matches &= matches - 1;
+            }
+            return -1;
+        }
+        if (cap == 16 && Vector256.IsHardwareAccelerated)
+        {
+            ref var h0 = ref hashes.GetSurePresentRef(0);
+            var vHash = Vector256.Create(hash);
+            var matches = Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0), vHash))
+                        | (Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0, 8), vHash)) << 8);
+            matches &= ~0u >>> (32 - count);
+            while (matches != 0)
+            {
+                var idx = BitOperations.TrailingZeroCount(matches);
+                if (default(TEq).Equals(entries.GetSurePresentRef(idx).Key, key))
+                    return idx;
+                matches &= matches - 1;
+            }
+            return -1;
+        }
+        if (cap == 8 && Vector256.IsHardwareAccelerated)
+        {
+            ref var h0 = ref hashes.GetSurePresentRef(0);
+            var matches = Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.LoadUnsafe(ref h0), Vector256.Create(hash)))
+                        & (~0u >>> (32 - count));
+            while (matches != 0)
+            {
+                var idx = BitOperations.TrailingZeroCount(matches);
+                if (default(TEq).Equals(entries.GetSurePresentRef(idx).Key, key))
+                    return idx;
+                matches &= matches - 1;
+            }
+            return -1;
+        }
+        if (cap == 4 && Vector128.IsHardwareAccelerated)
+        {
+            ref var h0 = ref hashes.GetSurePresentRef(0);
+            var matches = Vector128.ExtractMostSignificantBits(Vector128.Equals(Vector128.LoadUnsafe(ref h0), Vector128.Create(hash)))
+                        & (~0u >>> (32 - count));
+            while (matches != 0)
+            {
+                var idx = BitOperations.TrailingZeroCount(matches);
+                if (default(TEq).Equals(entries.GetSurePresentRef(idx).Key, key))
+                    return idx;
+                matches &= matches - 1;
+            }
+            return -1;
+        }
+#endif
+        for (var i = 0; i < count; ++i)
+            if (hashes.GetSurePresentRef(i) == hash &&
+                default(TEq).Equals(entries.GetSurePresentRef(i).Key, key))
+                return i;
         return -1;
     }
 
-    /// <summary>Allows to access and modify the present value in-place</summary>
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public ref V GetSurePresentValueRef(int index) =>
-        ref _entries.GetSurePresentEntryRef(index).Value;
-
-    /// <summary>Returns true if the map contains the `key`</summary>
-    [MethodImpl((MethodImplOptions)256)]
-    public bool Contains(K key) => GetEntryIndex(key) != -1;
-
-    /// <summary>Gets the reference to the existing value of the provided key, or the default value to set for the newly added key.</summary>
-    [MethodImpl((MethodImplOptions)256)]
-    public ref V GetOrAddValueRef(K key)
+    public static bool AddOrUpdate<TMap, K, V>(this ref TMap map, K key, in V value)
+        where TMap : struct, IMap<K, Entry<K, V>>
     {
-        var hash = default(TEq).GetHashCode(key);
-
-        var indexMask = _indexMask;
-        var entryCount = _entries.GetCount();
-
-        // if the free space is less than 1/8 of capacity (12.5%) then Resize
-        if (indexMask - entryCount <= (indexMask >>> HSmallMap.MinFreeCapacityShift))
-            indexMask = ResizeHashes(indexMask);
-
-        var hashMiddleMask = HSmallMap.HashAndIndexMask & ~indexMask; // todo: @perf put in its own field to avoid the redundant calculation
-        var hashMiddle = hash & hashMiddleMask;
-        var hashIndex = hash & indexMask;
-
-#if NET7_0_OR_GREATER
-        ref var hashesAndIndexes = ref MemoryMarshal.GetArrayDataReference(_packedHashesAndIndexes);
-#else
-        var hashesAndIndexes = _packedHashesAndIndexes;
-#endif
-        ref var h = ref HSmallMap.GetItemRef(ref hashesAndIndexes, hashIndex);
-
-        // 1. Skip over hashes with the bigger and equal probes. The hashes with bigger probes overlapping from the earlier ideal positions
-        var probes = 1;
-        while ((h >>> HSmallMap.ProbeCountShift) >= probes)
-        {
-            // 2. For the equal probes check for equality the hash middle part, and update the entry if the keys are equal too 
-            if (((h >>> HSmallMap.ProbeCountShift) == probes) & ((h & hashMiddleMask) == hashMiddle))
-            {
-                ref var e = ref _entries.GetSurePresentEntryRef(h & indexMask);
-#if DEBUG
-                Debug.WriteLine($"[Add] Probes and Hash parts are matching: probes {probes}, new key:`{key}` with matched hash of key:`{e.Key}`");
-#endif
-                if (default(TEq).Equals(e.Key, key))
-                    return ref e.Value;
-            }
-            h = ref HSmallMap.GetItemRef(ref hashesAndIndexes, ++hashIndex & indexMask);
-            ++probes;
-        }
-
-        // 3. We did not find the hash and therefore the key, so insert the new entry
-        var hRobinHooded = h;
-        h = (probes << HSmallMap.ProbeCountShift) | hashMiddle | entryCount; // old entryCount is the new index of the added hash
-#if DEBUG
-        _dbg.DebugCollectAndOutputProbes(probes, "Add");
-#endif
-        // 4. If the robin hooded hash is empty then we stop
-        // 5. Otherwise we steal the slot with the smaller probes
-        probes = hRobinHooded >>> HSmallMap.ProbeCountShift;
-        while (hRobinHooded != 0)
-        {
-            h = ref HSmallMap.GetItemRef(ref hashesAndIndexes, ++hashIndex & indexMask);
-            if ((h >>> HSmallMap.ProbeCountShift) < ++probes)
-            {
-#if DEBUG
-                if (h != 0)
-                    _dbg.RemoveProbes(h >>> HSmallMap.ProbeCountShift);
-                _dbg.DebugCollectAndOutputProbes(probes, "Add-RH");
-#endif
-                var tmp = h;
-                h = (probes << HSmallMap.ProbeCountShift) | (hRobinHooded & HSmallMap.HashAndIndexMask);
-
-                hRobinHooded = tmp;
-                probes = hRobinHooded >>> HSmallMap.ProbeCountShift;
-            }
-        }
-        return ref _entries.AppendEntryAndGetValueRef(key);
+        map.AddOrGetEntryRef(key, out var found).Value = value;
+        return found;
     }
 
-    /// <summary>Same as `GetOrAddValueRef` but provides the value to add or override for the existing key</summary>
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
     [MethodImpl((MethodImplOptions)256)]
-    public void AddOrUpdate(K key, in V value) =>
-        GetOrAddValueRef(key) = value;
-
-    /// <summary>Removes the hash and entry of the provided key or returns <see langword="false"/></summary>
-    [MethodImpl((MethodImplOptions)256)]
-    public bool TryRemove(K key)
+    public static bool TryAdd<TMap, K, V>(this ref TMap map, K key, in V value)
+        where TMap : struct, IMap<K, Entry<K, V>>
     {
-        var hash = default(TEq).GetHashCode(key);
-
-        var indexMask = _indexMask;
-        var hashMiddleMask = ~indexMask & HSmallMap.HashAndIndexMask;
-        var hashMiddle = hash & hashMiddleMask;
-        var hashIndex = hash & indexMask;
-
-#if NET7_0_OR_GREATER
-        ref var hashesAndIndexes = ref MemoryMarshal.GetArrayDataReference(_packedHashesAndIndexes);
-#else
-        var hashesAndIndexes = _packedHashesAndIndexes;
-#endif
-        ref var h = ref HSmallMap.GetItemRef(ref hashesAndIndexes, hashIndex);
-
-        var removed = false;
-
-        // 1. Skip over hashes with the bigger and equal probes. The hashes with bigger probes overlapping from the earlier ideal positions
-        var probes = 1;
-        while ((h >>> HSmallMap.ProbeCountShift) >= probes)
-        {
-            // 2. For the equal probes check for equality the hash middle part, and update the entry if the keys are equal too 
-            if (((h >>> HSmallMap.ProbeCountShift) == probes) & ((h & hashMiddleMask) == hashMiddle))
-            {
-                ref var e = ref _entries.GetSurePresentEntryRef(h & indexMask);
-                if (default(TEq).Equals(e.Key, key))
-                {
-                    _entries.SetTombstoneOrRemoveSurePresentEntry(h & indexMask);
-                    removed = true;
-                    h = 0;
-#if DEBUG
-                    _dbg.RemoveProbes(probes);
-#endif
-                    break;
-                }
-            }
-            h = ref HSmallMap.GetItemRef(ref hashesAndIndexes, ++hashIndex & indexMask);
-            ++probes;
-        }
-
-        if (!removed)
+        ref var entry = ref map.AddOrGetEntryRef(key, out var found);
+        if (found)
             return false;
-
-        var emptiedIndex = hashIndex & indexMask;
-        ref var emptied = ref h;
-        h = ref HSmallMap.GetItemRef(ref hashesAndIndexes, ++hashIndex & indexMask);
-
-        // move the next hash into the emptied slot until the next hash is empty or ideally positioned (hash is 0 or probe is 1)
-        while ((h >>> HSmallMap.ProbeCountShift) > 1)
-        {
-            // Decrease the probe count by one cause we moving the hash closer to the ideal index
-            emptied = (((h >>> HSmallMap.ProbeCountShift) - 1) << HSmallMap.ProbeCountShift) | (h & HSmallMap.HashAndIndexMask);
-            h = 0;
-
-            emptied = ref h;
-            h = ref HSmallMap.GetItemRef(ref hashesAndIndexes, ++hashIndex & indexMask);
-        }
+        entry.Value = value;
         return true;
     }
 
-    internal int ResizeHashes(int indexMask)
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ref V AddOrGetValueRef<K, V, TEq, TStackCap, TStackHashes, TStackEntries, THeapEntries>(
+        this ref SmallMap<K, Entry<K, V>, TEq, TStackCap, TStackHashes, TStackEntries, THeapEntries> map, K key, out bool found)
+        where TEq : struct, IEq<K>
+        where TStackCap : struct, ISize
+        where TStackHashes : struct, IStack<int, TStackCap, TStackHashes>
+        where TStackEntries : struct, IStack<Entry<K, V>, TStackCap, TStackEntries>
+        where THeapEntries : struct, IGrowingArray<Entry<K, V>> =>
+        ref map.AddOrGetEntryRef(key, out found).Value;
+
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ref V AddSureAbsentDefaultAndGetRef<K, V, TEq, TStackCap, TStackHashes, TStackEntries, THeapEntries>(
+        this ref SmallMap<K, Entry<K, V>, TEq, TStackCap, TStackHashes, TStackEntries, THeapEntries> map, K key)
+        where TEq : struct, IEq<K>
+        where TStackCap : struct, ISize
+        where TStackHashes : struct, IStack<int, TStackCap, TStackHashes>
+        where TStackEntries : struct, IStack<Entry<K, V>, TStackCap, TStackEntries>
+        where THeapEntries : struct, IGrowingArray<Entry<K, V>> =>
+        ref map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+
+    /// <summary>Looks up <paramref name="key"/> and returns a mutable ref to its value (or null ref when <paramref name="found"/> is false).</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static ref V TryGetValueRef<K, V, TEq, TStackCap, TStackHashes, TStackEntries, THeapEntries>(
+        this ref SmallMap<K, Entry<K, V>, TEq, TStackCap, TStackHashes, TStackEntries, THeapEntries> map, K key, out bool found)
+        where TEq : struct, IEq<K>
+        where TStackCap : struct, ISize
+        where TStackHashes : struct, IStack<int, TStackCap, TStackHashes>
+        where TStackEntries : struct, IStack<Entry<K, V>, TStackCap, TStackEntries>
+        where THeapEntries : struct, IGrowingArray<Entry<K, V>>
     {
-        if (indexMask == 0)
+        ref var entry = ref map.TryGetEntryRef(key, out found);
+        return ref found ? ref entry.Value : ref RefTools<V>.GetNullRef();
+    }
+
+    /// <summary>Tries to get the value associated with <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static bool TryGetValue<TMap, K, V>(this ref TMap map, K key, out V value)
+        where TMap : struct, IMap<K, Entry<K, V>>
+    {
+        if (map.TryGetEntry(key, out var entry))
         {
-            _indexMask = (1 << HSmallMap.MinCapacityBits) - 1;
-            _packedHashesAndIndexes = new int[1 << HSmallMap.MinCapacityBits];
-#if DEBUG
-            Debug.WriteLine($"[ResizeHashes] new empty hashes {_indexMask + 1} -> {_packedHashesAndIndexes.Length}");
-#endif
-            return _indexMask;
+            value = entry.Value;
+            return true;
         }
+        value = default;
+        return false;
+    }
 
-        var oldCapacity = indexMask + 1;
-        var newHashAndIndexMask = HSmallMap.HashAndIndexMask & ~oldCapacity;
-        var newIndexMask = (indexMask << 1) | 1;
+    /// <summary>Gets the value associated with <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static V GetValueOrDefault<TMap, K, V>(this ref TMap map, K key, V defaultValue = default)
+        where TMap : struct, IMap<K, Entry<K, V>> =>
+        map.TryGetEntry(key, out var entry) ? entry.Value : defaultValue;
 
-        var newHashesAndIndexes = new int[oldCapacity << 1];
+    /// <summary>Adds <paramref name="key"/> to a set; returns <see langword="true"/> if newly added (false if already present).</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public static bool Add<TMap, K>(this ref TMap set, K key)
+        where TMap : struct, IMap<K, Entry<K>>
+    {
+        set.AddOrGetEntryRef(key, out var found);
+        return !found;
+    }
+}
 
-#if NET7_0_OR_GREATER
-        ref var newHashes = ref MemoryMarshal.GetArrayDataReference(newHashesAndIndexes);
-        ref var oldHashes = ref MemoryMarshal.GetArrayDataReference(_packedHashesAndIndexes);
-        var oldHash = oldHashes;
+/// <summary>
+/// Generic hybrid stack+heap Robin-Hood hash map with 32-bit packed metadata slots and pluggable entry storage.
+/// Use <see cref="SmallMap4{K,V,TEq}"/> through <see cref="SmallMap64{K,V,TEq}"/>,
+/// <see cref="SmallSet4{K,TEq}"/> through <see cref="SmallSet64{K,TEq}"/>,
+/// or <see cref="SmallMap.New{K,V,TEq}(uint)"/> for ergonomic instantiation.
+/// </summary>
+[DebuggerDisplay("Count = {Count}, Capacity = {Capacity}")]
+public struct SmallMap<K, TEntry, TEq, TStackCap, TStackHashes, TStackEntries, THeapEntries>
+    : SmallMap.IMap<K, TEntry>, IReadOnlyCollection<TEntry>
+    where TEntry : struct, SmallMap.IEntry<K>
+    where TEq : struct, IEq<K>
+    where TStackCap : struct, ISize
+    where TStackHashes : struct, IStack<int, TStackCap, TStackHashes>
+    where TStackEntries : struct, IStack<TEntry, TStackCap, TStackEntries>
+    where THeapEntries : struct, IGrowingArray<TEntry>
+{
+    // 32-bit metadata slot layout:
+    //   bits 31..27 (5 bits): probe distance 1..31 (0 = empty, 31 = saturated >= 31)
+    //   bits 26..k          : middle bits of hash (hash & (~indexMask & HashAndIndexMask))
+    //   bits (k-1)..0       : entryIndex (0 .. _entryCount - 1), strictly < capacity
+    internal int[] _meta;
+    internal int _indexMask;
+    internal int _entryCount;
+    internal int _removedCount;
+
+#pragma warning disable IDE0044, CS0649
+    internal TStackHashes _stackHashes;
+    internal TStackEntries _stackEntries;
+    internal THeapEntries _heapEntries;
+#pragma warning restore CS0649, IDE0044
+
+    /// <summary>Number of live entries in the map.</summary>
+    public int Count => _entryCount - _removedCount;
+
+    /// <summary>Total allocated entry slots (including tombstones).</summary>
+    public int EntryCount => _entryCount;
+
+    /// <summary>Number of removed (tombstoned) slots.</summary>
+    public int RemovedCount => _removedCount;
+
+    /// <summary>Current hash metadata capacity (0 while purely on stack).</summary>
+    public int Capacity => _meta != null ? _indexMask + 1 : _stackEntries.Capacity;
+
+    /// <summary>Exposes the 32-bit packed metadata array (null while purely on stack).</summary>
+    public int[] PackedMetadata => _meta;
+
+    /// <summary>Exposes heap entries storage.</summary>
+    public THeapEntries HeapEntries => _heapEntries;
+
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap(uint capacity)
+    {
+        var cap = capacity <= SmallMap.MinCapacity ? SmallMap.MinCapacity : (int)BitOps.NextPowerOfTwo(capacity);
+        var stackCap = default(TStackCap).Size;
+        if (cap <= stackCap)
+            cap = stackCap << 1;
+        _meta = new int[cap];
+        _indexMask = cap - 1;
+        _entryCount = 0;
+        _removedCount = 0;
+        _stackHashes = default;
+        _stackEntries = default;
+        _heapEntries = default;
+        if (cap > stackCap)
+            _heapEntries.Init((uint)(cap - stackCap));
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref TEntry GetSurePresentEntryRef(int entryIndex)
+    {
+        Debug.Assert((uint)entryIndex < (uint)_entryCount, $"Index {entryIndex} out of range [0, {_entryCount})");
+        var stackCap = _stackEntries.Capacity;
+        if (stackCap > 0 && entryIndex < stackCap)
+            return ref _stackEntries.GetSurePresentRef(entryIndex);
+        return ref _heapEntries.GetSurePresentRef(entryIndex - stackCap);
+    }
+
+    /// <summary>Returns the key stored at <paramref name="entryIndex"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public K GetSurePresentKey(int entryIndex) => GetSurePresentEntryRef(entryIndex).Key;
+
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    private ref TEntry AppendEntry(K key, int entryIndex)
+    {
+        var stackCap = _stackEntries.Capacity;
+        if (stackCap > 0 && entryIndex < stackCap)
+        {
+            ref var se = ref _stackEntries.GetSurePresentRef(entryIndex);
+            se.Key = key;
+            return ref se;
+        }
+        var heapIndex = entryIndex - stackCap;
+        if (heapIndex >= _heapEntries.Capacity)
+            _heapEntries.DoubleCapacity();
+        ref var he = ref _heapEntries.GetSurePresentRef(heapIndex);
+        he.Key = key;
+        return ref he;
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public bool ContainsKey(K key) => TryGetIndex(key) != -1;
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public int TryGetIndex(K key)
+    {
+        if (_meta != null)
+            return TryGetIndexInMeta(key, default(TEq).GetHashCode(key));
+        if (_stackEntries.Capacity > 0 && _entryCount != 0)
+            return _stackEntries.TryGetStackEntryIndex(ref _stackHashes, _entryCount, key, default(TEq).GetHashCode(key), Pass<TEq, TStackCap, TEntry>.It);
+        return -1;
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public bool TryGetEntry(K key, out TEntry entry)
+    {
+        if (_meta != null)
+        {
+            var hash = default(TEq).GetHashCode(key);
+            var indexMask = _indexMask;
+            var hashMiddleMask = SmallMap.HashAndIndexMask & ~indexMask;
+            var hashMiddle = hash & hashMiddleMask;
+            var metaIndex = hash & indexMask;
+#if SUPPORTS_UNSAFE
+            ref var metaBase = ref MemoryMarshal.GetArrayDataReference(_meta);
+            var h = Unsafe.Add(ref metaBase, metaIndex);
 #else
-        var newHashes = newHashesAndIndexes;
-        var oldHashes = _packedHashesAndIndexes;
-        var oldHash = oldHashes[0];
+            var meta = _meta;
+            var h = meta[metaIndex];
 #endif
-        // Overflow segment is wrapped-around hashes
-        // and! the hashes at the beginning robin hooded by the wrapped-around hashes
-        var i = 0;
-        while ((oldHash >>> HSmallMap.ProbeCountShift) > 1)
-            oldHash = HSmallMap.GetItem(ref oldHashes, ++i);
+            var probe = 1;
+            while (true)
+            {
+                var probeDistance = (int)((uint)h >>> SmallMap.ProbeShift) - probe;
+                if (probeDistance == 0)
+                {
+                    if ((h & hashMiddleMask) == hashMiddle)
+                    {
+                        ref var e = ref GetSurePresentEntryRef(h & indexMask);
+                        if (default(TEq).Equals(e.Key, key))
+                        {
+                            entry = e;
+                            return true;
+                        }
+                    }
+                    if (probe == SmallMap.MaxProbeCount)
+                        --probe;
+                }
+                else if (probeDistance < 0)
+                    break;
 
-        var oldCapacityWithOverflowSegment = i + oldCapacity;
+                metaIndex = (metaIndex + 1) & indexMask;
+#if SUPPORTS_UNSAFE
+                h = Unsafe.Add(ref metaBase, metaIndex);
+#else
+                h = meta[metaIndex];
+#endif
+                ++probe;
+            }
+        }
+        else if (_stackEntries.Capacity > 0 && _entryCount != 0)
+        {
+            var i = _stackEntries.TryGetStackEntryIndex(ref _stackHashes, _entryCount, key, default(TEq).GetHashCode(key), Pass<TEq, TStackCap, TEntry>.It);
+            if (i != -1)
+            {
+                entry = _stackEntries.GetSurePresentRef(i);
+                return true;
+            }
+        }
+        entry = default;
+        return false;
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref TEntry TryGetEntryRef(K key, out bool found)
+    {
+#if NET6_0_OR_GREATER
+        ref var entry = ref TryGetEntryRefOrNullRef(key);
+        found = !Unsafe.IsNullRef(ref entry);
+        return ref entry;
+#else
+        if (_meta != null)
+            return ref TryGetEntryRefInMeta(key, default(TEq).GetHashCode(key), out found);
+        if (_stackEntries.Capacity > 0 && _entryCount != 0)
+        {
+            var i = _stackEntries.TryGetStackEntryIndex(ref _stackHashes, _entryCount, key, default(TEq).GetHashCode(key), Pass<TEq, TStackCap, TEntry>.It);
+            if (found = i != -1)
+                return ref _stackEntries.GetSurePresentRef(i);
+        }
+        else
+            found = false;
+        return ref RefTools<TEntry>.GetNullRef();
+#endif
+    }
+
+#if NET6_0_OR_GREATER
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref TEntry TryGetEntryRefOrNullRef(K key)
+    {
+        if (_meta != null)
+            return ref TryGetEntryRefOrNullRefInMeta(key, default(TEq).GetHashCode(key));
+        if (_stackEntries.Capacity > 0 && _entryCount != 0)
+        {
+            var i = _stackEntries.TryGetStackEntryIndex(ref _stackHashes, _entryCount, key, default(TEq).GetHashCode(key), Pass<TEq, TStackCap, TEntry>.It);
+            if (i != -1)
+                return ref _stackEntries.GetSurePresentRef(i);
+        }
+        return ref Unsafe.NullRef<TEntry>();
+    }
+
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    private ref TEntry TryGetEntryRefOrNullRefInMeta(K key, int hash)
+    {
+        var indexMask = _indexMask;
+        var hashMiddleMask = SmallMap.HashAndIndexMask & ~indexMask;
+        var hashMiddle = hash & hashMiddleMask;
+        var metaIndex = hash & indexMask;
+        ref var metaBase = ref MemoryMarshal.GetArrayDataReference(_meta);
+        var h = Unsafe.Add(ref metaBase, metaIndex);
+        var probe = 1;
         while (true)
         {
-            if (oldHash != 0)
+            var probeDistance = (int)((uint)h >>> SmallMap.ProbeShift) - probe;
+            if (probeDistance == 0)
             {
-                // get the new hash index from the old one with the next bit equal to the `oldCapacity`
-                var indexWithNextBit = (oldHash & oldCapacity) | (((i + 1) - (oldHash >>> HSmallMap.ProbeCountShift)) & indexMask);
-
-                // no need for robin-hooding because we already did it for the old hashes and 
-                // now just sparcing the hashes into the new array which are already in order
-                var probes = 1;
-                ref var newHash = ref HSmallMap.GetItemRef(ref newHashes, indexWithNextBit);
-                while (newHash != 0)
+                if ((h & hashMiddleMask) == hashMiddle)
                 {
-                    newHash = ref HSmallMap.GetItemRef(ref newHashes, ++indexWithNextBit & newIndexMask);
-                    ++probes;
+                    ref var entry = ref GetSurePresentEntryRef(h & indexMask);
+                    if (default(TEq).Equals(entry.Key, key))
+                        return ref entry;
                 }
-                newHash = (probes << HSmallMap.ProbeCountShift) | (oldHash & newHashAndIndexMask);
+                if (probe == SmallMap.MaxProbeCount)
+                    --probe;
             }
+            else if (probeDistance < 0)
+                return ref Unsafe.NullRef<TEntry>();
 
-            if (++i >= oldCapacityWithOverflowSegment)
-                break;
-
-            oldHash = HSmallMap.GetItem(ref oldHashes, i & indexMask);
+            metaIndex = (metaIndex + 1) & indexMask;
+            h = Unsafe.Add(ref metaBase, metaIndex);
+            ++probe;
         }
-#if DEBUG
-        Debug.WriteLine($"[ResizeHashes] {oldCapacity} -> {newHashesAndIndexes.Length}");
-        _dbg.DebugReCollectAndOutputProbes(newHashesAndIndexes);
+    }
 #endif
 
-        _indexMask = _indexMask << 1 | 1;
-        _packedHashesAndIndexes = newHashesAndIndexes;
+    [MethodImpl((MethodImplOptions)256)]
+    private int TryGetIndexInMeta(K key, int hash)
+    {
+        var indexMask = _indexMask;
+        var hashMiddleMask = SmallMap.HashAndIndexMask & ~indexMask;
+        var hashMiddle = hash & hashMiddleMask;
+        var metaIndex = hash & indexMask;
+#if SUPPORTS_UNSAFE
+        ref var metaBase = ref MemoryMarshal.GetArrayDataReference(_meta);
+        var h = Unsafe.Add(ref metaBase, metaIndex);
+#else
+        var meta = _meta;
+        var h = meta[metaIndex];
+#endif
+        var probe = 1;
+        while (true)
+        {
+            var probeDistance = (int)((uint)h >>> SmallMap.ProbeShift) - probe;
+            if (probeDistance == 0)
+            {
+                if ((h & hashMiddleMask) == hashMiddle)
+                {
+                    var entryIndex = h & indexMask;
+                    if (default(TEq).Equals(GetSurePresentEntryRef(entryIndex).Key, key))
+                        return entryIndex;
+                }
+                if (probe == SmallMap.MaxProbeCount)
+                    --probe;
+            }
+            else if (probeDistance < 0)
+                return -1;
+
+            metaIndex = (metaIndex + 1) & indexMask;
+#if SUPPORTS_UNSAFE
+            h = Unsafe.Add(ref metaBase, metaIndex);
+#else
+            h = meta[metaIndex];
+#endif
+            ++probe;
+        }
+    }
+
+#if !NET6_0_OR_GREATER
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    private ref TEntry TryGetEntryRefInMeta(K key, int hash, out bool found)
+    {
+        var indexMask = _indexMask;
+        var hashMiddleMask = SmallMap.HashAndIndexMask & ~indexMask;
+        var hashMiddle = hash & hashMiddleMask;
+        var metaIndex = hash & indexMask;
+#if SUPPORTS_UNSAFE
+        ref var metaBase = ref MemoryMarshal.GetArrayDataReference(_meta);
+        var h = Unsafe.Add(ref metaBase, metaIndex);
+#else
+        var meta = _meta;
+        var h = meta[metaIndex];
+#endif
+        var probe = 1;
+        while (true)
+        {
+            var probeDistance = (int)((uint)h >>> SmallMap.ProbeShift) - probe;
+            if (probeDistance == 0)
+            {
+                if ((h & hashMiddleMask) == hashMiddle)
+                {
+                    ref var entry = ref GetSurePresentEntryRef(h & indexMask);
+                    if (default(TEq).Equals(entry.Key, key))
+                    {
+                        found = true;
+                        return ref entry;
+                    }
+                }
+                if (probe == SmallMap.MaxProbeCount)
+                    --probe;
+            }
+            else if (probeDistance < 0)
+            {
+                found = false;
+                return ref RefTools<TEntry>.GetNullRef();
+            }
+
+            metaIndex = (metaIndex + 1) & indexMask;
+#if SUPPORTS_UNSAFE
+            h = Unsafe.Add(ref metaBase, metaIndex);
+#else
+            h = meta[metaIndex];
+#endif
+            ++probe;
+        }
+    }
+#endif
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref TEntry AddOrGetEntryRef(K key, out bool found)
+    {
+        var hash = default(TEq).GetHashCode(key);
+        if (_meta != null)
+            return ref AddOrGetRefInMeta(key, hash, out found);
+
+        var stackCap = _stackEntries.Capacity;
+        if (stackCap > 0)
+        {
+            var i = _stackEntries.TryGetStackEntryIndex(ref _stackHashes, _entryCount, key, hash, Pass<TEq, TStackCap, TEntry>.It);
+            if (found = i != -1)
+                return ref _stackEntries.GetSurePresentRef(i);
+
+            if (_entryCount < stackCap)
+            {
+                var idx = _entryCount++;
+                _stackHashes.GetSurePresentRef(idx) = hash;
+                ref var se = ref _stackEntries.GetSurePresentRef(idx);
+                se.Key = key;
+                return ref se;
+            }
+        }
+
+        found = false;
+        return ref MigrateToHeapAndAddEntry(key, hash);
+    }
+
+    /// <inheritdoc/>
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    public ref TEntry AddSureAbsentDefaultEntryAndGetRef(K key)
+    {
+        var hash = default(TEq).GetHashCode(key);
+        if (_meta != null)
+            return ref AddSureAbsentInMeta(key, hash);
+
+        var stackCap = _stackEntries.Capacity;
+        if (stackCap > 0 && _entryCount < stackCap)
+        {
+            var idx = _entryCount++;
+            _stackHashes.GetSurePresentRef(idx) = hash;
+            ref var se = ref _stackEntries.GetSurePresentRef(idx);
+            se.Key = key;
+            return ref se;
+        }
+
+        return ref MigrateToHeapAndAddEntry(key, hash);
+    }
+
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    private ref TEntry AddOrGetRefInMeta(K key, int hash, out bool found)
+    {
+        var indexMask = _indexMask;
+        var cap = indexMask + 1;
+        // Resize before insert if free slots <= 25% of capacity (guarantees _entryCount < cap and short probe chains)
+        if (cap - _entryCount <= (cap >>> SmallMap.MinFreeCapacityShift))
+            indexMask = ResizeMetadata();
+
+        var notIndexMask = ~indexMask;
+        var hashMiddle = hash & (SmallMap.HashAndIndexMask & notIndexMask);
+        var metaIndex = hash & indexMask;
+        var probeShifted = SmallMap.ProbeOne;
+        var probeAndHash = SmallMap.ProbeOne | hashMiddle;
+#if SUPPORTS_UNSAFE
+        ref var metaBase = ref MemoryMarshal.GetArrayDataReference(_meta);
+        ref var mRef = ref Unsafe.Add(ref metaBase, metaIndex);
+#else
+        var meta = _meta;
+        ref var mRef = ref meta[metaIndex];
+#endif
+        // Loop 1: Lookup existing key or find Robin-Hood insert point
+        while (true)
+        {
+            var h = mRef;
+            if ((uint)h < (uint)probeShifted)
+                break;
+
+            if ((h & notIndexMask) == probeAndHash)
+            {
+                ref var entry = ref GetSurePresentEntryRef(h & indexMask);
+                if (default(TEq).Equals(entry.Key, key))
+                {
+                    found = true;
+                    return ref entry;
+                }
+            }
+
+            if ((uint)probeShifted == SmallMap.MaxProbeShiftedU &&
+                (uint)(h & SmallMap.ProbeMask) == SmallMap.MaxProbeShiftedU &&
+                GetTrueProbe(metaIndex, h & indexMask, indexMask) < (((metaIndex - (hash & indexMask)) & indexMask) + 1))
+                break;
+
+            metaIndex = (metaIndex + 1) & indexMask;
+#if SUPPORTS_UNSAFE
+            mRef = ref Unsafe.Add(ref metaBase, metaIndex);
+#else
+            mRef = ref meta[metaIndex];
+#endif
+            if ((uint)probeShifted < SmallMap.MaxProbeShiftedU)
+            {
+                probeShifted += SmallMap.ProbeOne;
+                probeAndHash += SmallMap.ProbeOne;
+            }
+        }
+
+        // Loop 2: Key is guaranteed absent — place new slot and Robin-Hood shift any displaced entry
+        found = false;
+        var newEntryIndex = _entryCount++;
+        var displaced = mRef;
+        mRef = probeAndHash | newEntryIndex;
+
+        while (displaced != 0)
+        {
+            if ((uint)(displaced & SmallMap.ProbeMask) < SmallMap.MaxProbeShiftedU)
+                displaced += SmallMap.ProbeOne;
+            var dProbeShifted = displaced & SmallMap.ProbeMask;
+            metaIndex = (metaIndex + 1) & indexMask;
+#if SUPPORTS_UNSAFE
+            mRef = ref Unsafe.Add(ref metaBase, metaIndex);
+#else
+            mRef = ref meta[metaIndex];
+#endif
+            var cur = mRef;
+            if ((uint)cur < (uint)dProbeShifted ||
+                ((uint)dProbeShifted == SmallMap.MaxProbeShiftedU &&
+                 (uint)(cur & SmallMap.ProbeMask) == SmallMap.MaxProbeShiftedU &&
+                 GetTrueProbe(metaIndex, cur & indexMask, indexMask) < GetTrueProbe(metaIndex, displaced & indexMask, indexMask)))
+            {
+                mRef = displaced;
+                displaced = cur;
+            }
+        }
+
+        return ref AppendEntry(key, newEntryIndex);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int GetTrueProbe(int slotIdx, int entryIdx, int indexMask)
+    {
+        var ideal = default(TEq).GetHashCode(GetSurePresentEntryRef(entryIdx).Key) & indexMask;
+        return ((slotIdx - ideal) & indexMask) + 1;
+    }
+
+    [UnscopedRef]
+    [MethodImpl((MethodImplOptions)256)]
+    private ref TEntry AddSureAbsentInMeta(K key, int hash)
+    {
+        var indexMask = _indexMask;
+        var cap = indexMask + 1;
+        if (cap - _entryCount <= (cap >>> SmallMap.MinFreeCapacityShift))
+            indexMask = ResizeMetadata();
+
+        var newEntryIndex = _entryCount++;
+        PutMetadataRobinHood(_meta, indexMask, hash, newEntryIndex);
+        return ref AppendEntry(key, newEntryIndex);
+    }
+
+    [MethodImpl((MethodImplOptions)256)]
+    private void PutMetadataRobinHood(int[] meta, int indexMask, int hash, int entryIndex)
+    {
+        var hashMiddle = hash & (SmallMap.HashAndIndexMask & ~indexMask);
+        var metaVal = SmallMap.ProbeOne | hashMiddle | entryIndex;
+        var probeShifted = SmallMap.ProbeOne;
+        var idx = hash & indexMask;
+#if SUPPORTS_UNSAFE
+        ref var metaBase = ref MemoryMarshal.GetArrayDataReference(meta);
+#endif
+        while (true)
+        {
+#if SUPPORTS_UNSAFE
+            ref var slot = ref Unsafe.Add(ref metaBase, idx);
+#else
+            ref var slot = ref meta[idx];
+#endif
+            var cur = slot;
+            if (cur == 0)
+            {
+                slot = metaVal;
+                return;
+            }
+            if ((uint)cur < (uint)probeShifted ||
+                ((uint)probeShifted == SmallMap.MaxProbeShiftedU &&
+                 (uint)(cur & SmallMap.ProbeMask) == SmallMap.MaxProbeShiftedU &&
+                 GetTrueProbe(idx, cur & indexMask, indexMask) < GetTrueProbeForMetaVal(idx, metaVal, entryIndex, hash, indexMask)))
+            {
+                slot = metaVal;
+                metaVal = cur;
+                probeShifted = cur & SmallMap.ProbeMask;
+            }
+            idx = (idx + 1) & indexMask;
+            if ((uint)probeShifted < SmallMap.MaxProbeShiftedU)
+            {
+                probeShifted += SmallMap.ProbeOne;
+                metaVal += SmallMap.ProbeOne;
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int GetTrueProbeForMetaVal(int slotIdx, int metaVal, int newEntryIndex, int newKeyHash, int indexMask)
+    {
+        var eIdx = metaVal & indexMask;
+        var ideal = eIdx == newEntryIndex
+            ? newKeyHash & indexMask
+            : default(TEq).GetHashCode(GetSurePresentEntryRef(eIdx).Key) & indexMask;
+        return ((slotIdx - ideal) & indexMask) + 1;
+    }
+
+    [UnscopedRef]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ref TEntry MigrateToHeapAndAddEntry(K key, int hash)
+    {
+        var stackCap = _stackEntries.Capacity;
+        var newCap = stackCap << 1;
+        if (newCap < SmallMap.MinCapacity)
+            newCap = SmallMap.MinCapacity;
+
+        var meta = new int[newCap];
+        var indexMask = newCap - 1;
+        _meta = meta;
+        _indexMask = indexMask;
+
+        // Re-index existing stack entries (they remain on the stack without copying).
+        for (var i = 0; i < stackCap; ++i)
+            PutMetadataRobinHood(meta, indexMask, _stackHashes.GetSurePresentRef(i), i);
+
+        var newEntryIndex = _entryCount++;
+        PutMetadataRobinHood(meta, indexMask, hash, newEntryIndex);
+
+        if (_heapEntries.Capacity == 0)
+            _heapEntries.Init((uint)SmallMap.MinCapacity);
+
+        ref var he = ref _heapEntries.GetSurePresentRef(0);
+        he.Key = key;
+        return ref he;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int ResizeMetadata()
+    {
+        var oldMeta = _meta;
+        var oldIndexMask = _indexMask;
+        var oldCap = oldIndexMask + 1;
+        var newCap = oldCap << 1;
+        var newIndexMask = newCap - 1;
+        var newMiddleMask = SmallMap.HashAndIndexMask & ~newIndexMask;
+        var newMeta = new int[newCap];
+
+#if SUPPORTS_UNSAFE
+        ref var oldBase = ref MemoryMarshal.GetArrayDataReference(oldMeta);
+        ref var newBase = ref MemoryMarshal.GetArrayDataReference(newMeta);
+#endif
+        for (var i = 0; i < oldCap; ++i)
+        {
+#if SUPPORTS_UNSAFE
+            var h = Unsafe.Add(ref oldBase, i);
+#else
+            var h = oldMeta[i];
+#endif
+            if (h == 0)
+                continue;
+
+            var entryIndex = h & oldIndexMask;
+            var slotProbe = (int)((uint)h >>> SmallMap.ProbeShift);
+            int idx;
+            int metaVal;
+            if (slotProbe < SmallMap.MaxProbeCount)
+            {
+                // Recover ideal index in newCap without touching keys or calling GetHashCode:
+                // bit oldCap of h was the lowest bit of oldMiddleMask; entryIndex < oldCap so bit oldCap of entryIndex is 0.
+                idx = (h & oldCap) | ((i - (slotProbe - 1)) & oldIndexMask);
+                metaVal = SmallMap.ProbeOne | (h & newMiddleMask) | entryIndex;
+            }
+            else
+            {
+                // Rare saturated probe (>= 31): recompute exact hash from the key.
+                var hash = default(TEq).GetHashCode(GetSurePresentEntryRef(entryIndex).Key);
+                idx = hash & newIndexMask;
+                metaVal = SmallMap.ProbeOne | (hash & newMiddleMask) | entryIndex;
+            }
+
+            var probeShifted = SmallMap.ProbeOne;
+            while (true)
+            {
+#if SUPPORTS_UNSAFE
+                ref var slot = ref Unsafe.Add(ref newBase, idx);
+#else
+                ref var slot = ref newMeta[idx];
+#endif
+                var cur = slot;
+                if (cur == 0)
+                {
+                    slot = metaVal;
+                    break;
+                }
+                if ((uint)cur < (uint)probeShifted ||
+                    ((uint)probeShifted == SmallMap.MaxProbeShiftedU &&
+                     (uint)(cur & SmallMap.ProbeMask) == SmallMap.MaxProbeShiftedU &&
+                     GetTrueProbe(idx, cur & newIndexMask, newIndexMask) < GetTrueProbe(idx, metaVal & newIndexMask, newIndexMask)))
+                {
+                    slot = metaVal;
+                    metaVal = cur;
+                    probeShifted = cur & SmallMap.ProbeMask;
+                }
+                idx = (idx + 1) & newIndexMask;
+                if ((uint)probeShifted < SmallMap.MaxProbeShiftedU)
+                {
+                    probeShifted += SmallMap.ProbeOne;
+                    metaVal += SmallMap.ProbeOne;
+                }
+            }
+        }
+
+        _meta = newMeta;
+        _indexMask = newIndexMask;
         return newIndexMask;
     }
 
-    /// <inheritdoc />
+    /// <inheritdoc/>
     [MethodImpl((MethodImplOptions)256)]
-    public Enumerator GetEnumerator() => new(_entries); // prevents the boxing of the enumerator struct
+    public bool TryRemove(K key) => TryRemove(key, out _);
 
-    /// <inheritdoc />
-    IEnumerator<HSmallMap.Entry<K, V>> IEnumerable<HSmallMap.Entry<K, V>>.GetEnumerator() => GetEnumerator();
-
-    /// <inheritdoc />
-    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
-
-    /// <summary>Enumerator of the entries in the order of their addition to the map</summary>
-    public struct Enumerator : IEnumerator<HSmallMap.Entry<K, V>>
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed entry.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public bool TryRemove(K key, out TEntry removedEntry)
     {
-        private int _index;
-        private HSmallMap.Entry<K, V> _current;
-        private readonly TEntries _entries;
-        private int _countIncludingRemoved;
-        internal Enumerator(TEntries entries)
+        if (_entryCount == _removedCount)
         {
-            _index = 0;
-            _current = default;
-            _entries = entries;
-            _countIncludingRemoved = entries.GetCount();
+            removedEntry = default;
+            return false;
         }
 
-        /// <summary>Move to the next entry in the order of their addition to the map</summary>
+        var hash = default(TEq).GetHashCode(key);
+        if (_meta == null)
+        {
+            if (_stackEntries.Capacity == 0)
+            {
+                removedEntry = default;
+                return false;
+            }
+            var idx = _stackEntries.TryGetStackEntryIndex(ref _stackHashes, _entryCount, key, hash, Pass<TEq, TStackCap, TEntry>.It);
+            if (idx == -1)
+            {
+                removedEntry = default;
+                return false;
+            }
+            removedEntry = _stackEntries.GetSurePresentRef(idx);
+            var last = --_entryCount;
+            for (var i = idx; i < last; ++i)
+            {
+                _stackHashes.GetSurePresentRef(i) = _stackHashes.GetSurePresentRef(i + 1);
+                _stackEntries.GetSurePresentRef(i) = _stackEntries.GetSurePresentRef(i + 1);
+            }
+            _stackHashes.GetSurePresentRef(last) = 0;
+            _stackEntries.GetSurePresentRef(last) = default;
+            return true;
+        }
+
+        return TryRemoveInMeta(key, hash, out removedEntry);
+    }
+
+    private bool TryRemoveInMeta(K key, int hash, out TEntry removedEntry)
+    {
+        var indexMask = _indexMask;
+        var notIndexMask = ~indexMask;
+        var hashMiddle = hash & (SmallMap.HashAndIndexMask & notIndexMask);
+        var metaIndex = hash & indexMask;
+        var probeShifted = SmallMap.ProbeOne;
+        var probeAndHash = SmallMap.ProbeOne | hashMiddle;
+#if SUPPORTS_UNSAFE
+        ref var metaBase = ref MemoryMarshal.GetArrayDataReference(_meta);
+#else
+        var meta = _meta;
+#endif
+        while (true)
+        {
+#if SUPPORTS_UNSAFE
+            var h = Unsafe.Add(ref metaBase, metaIndex);
+#else
+            var h = meta[metaIndex];
+#endif
+            if ((uint)h < (uint)probeShifted)
+            {
+                removedEntry = default;
+                return false;
+            }
+
+            if ((h & notIndexMask) == probeAndHash)
+            {
+                var entryIndex = h & indexMask;
+                ref var entry = ref GetSurePresentEntryRef(entryIndex);
+                if (default(TEq).Equals(entry.Key, key))
+                {
+                    removedEntry = entry;
+                    entry = default;
+                    entry.Key = default(TEq).GetTombstone();
+                    ++_removedCount;
+                    break;
+                }
+            }
+
+            metaIndex = (metaIndex + 1) & indexMask;
+            if ((uint)probeShifted < SmallMap.MaxProbeShiftedU)
+            {
+                probeShifted += SmallMap.ProbeOne;
+                probeAndHash += SmallMap.ProbeOne;
+            }
+        }
+
+        // Backward-shift deletion preserves the Robin-Hood invariant without metadata tombstones.
+        var curIdx = metaIndex;
+        while (true)
+        {
+            var nextIdx = (curIdx + 1) & indexMask;
+#if SUPPORTS_UNSAFE
+            var nextH = Unsafe.Add(ref metaBase, nextIdx);
+#else
+            var nextH = meta[nextIdx];
+#endif
+            var nextProbeShifted = nextH & SmallMap.ProbeMask;
+            if ((uint)nextProbeShifted <= (uint)SmallMap.ProbeOne)
+            {
+#if SUPPORTS_UNSAFE
+                Unsafe.Add(ref metaBase, curIdx) = 0;
+#else
+                meta[curIdx] = 0;
+#endif
+                return true;
+            }
+
+            int shifted;
+            if ((uint)nextProbeShifted < SmallMap.MaxProbeShiftedU)
+                shifted = nextH - SmallMap.ProbeOne;
+            else
+            {
+                var eIdx = nextH & indexMask;
+                var ideal = default(TEq).GetHashCode(GetSurePresentEntryRef(eIdx).Key) & indexMask;
+                var newProbe = ((curIdx - ideal) & indexMask) + 1;
+                if (newProbe > SmallMap.MaxProbeCount) newProbe = SmallMap.MaxProbeCount;
+                shifted = (newProbe << SmallMap.ProbeShift) | (nextH & SmallMap.HashAndIndexMask);
+            }
+#if SUPPORTS_UNSAFE
+            Unsafe.Add(ref metaBase, curIdx) = shifted;
+#else
+            meta[curIdx] = shifted;
+#endif
+            curIdx = nextIdx;
+        }
+    }
+
+    /// <inheritdoc/>
+    [MethodImpl((MethodImplOptions)256)]
+    public void Clear()
+    {
+        var stackCap = _stackEntries.Capacity;
+        if (stackCap > 0)
+        {
+            _stackHashes = default;
+            _stackEntries = default;
+        }
+        var heapUsed = _entryCount - stackCap;
+        if (heapUsed > 0)
+            _heapEntries.Clear(heapUsed);
+        if (_meta != null)
+            Array.Clear(_meta, 0, _meta.Length);
+        _entryCount = 0;
+        _removedCount = 0;
+    }
+
+    /// <summary>Returns a struct enumerator over live entries in insertion order.</summary>
+    [MethodImpl((MethodImplOptions)256)]
+    public Enumerator GetEnumerator() => new Enumerator(this);
+    IEnumerator<TEntry> IEnumerable<TEntry>.GetEnumerator() => GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+    /// <summary>Struct enumerator over live entries in insertion order.</summary>
+    public struct Enumerator : IEnumerator<TEntry>
+    {
+        private SmallMap<K, TEntry, TEq, TStackCap, TStackHashes, TStackEntries, THeapEntries> _map;
+        private int _index;
+        private TEntry _current;
+
+        internal Enumerator(SmallMap<K, TEntry, TEq, TStackCap, TStackHashes, TStackEntries, THeapEntries> map)
+        {
+            _map = map;
+            _index = 0;
+            _current = default;
+        }
+
+        /// <inheritdoc/>
         [MethodImpl((MethodImplOptions)256)]
         public bool MoveNext()
         {
-        skipRemoved:
-            if (_index < _countIncludingRemoved)
+            if (_map._removedCount == 0)
             {
-                ref var e = ref _entries.GetSurePresentEntryRef(_index++);
-                if (!default(TEq).Equals(e.Key, default(TEq).GetTombstone()))
+                if (_index < _map._entryCount)
+                {
+                    _current = _map.GetSurePresentEntryRef(_index++);
+                    return true;
+                }
+                _current = default;
+                return false;
+            }
+            var tombstone = default(TEq).GetTombstone();
+            while (_index < _map._entryCount)
+            {
+                ref var e = ref _map.GetSurePresentEntryRef(_index++);
+                if (!default(TEq).Equals(e.Key, tombstone))
                 {
                     _current = e;
                     return true;
                 }
-                ++_countIncludingRemoved;
-                goto skipRemoved;
             }
             _current = default;
             return false;
         }
 
-        /// <inheritdoc />
-        public HSmallMap.Entry<K, V> Current => _current;
+        /// <inheritdoc/>
+        public TEntry Current => _current;
         object IEnumerator.Current => _current;
-
-        void IEnumerator.Reset()
-        {
-            _index = 0;
-            _countIncludingRemoved = _entries.GetCount();
-            _current = default;
-        }
-
-        /// <inheritdoc />
+        /// <inheritdoc/>
+        public void Reset() { _index = 0; _current = default; }
+        /// <inheritdoc/>
         public void Dispose() { }
     }
 }
+
+/// <summary>Heap-only Robin-Hood hash map backed by stable-ref <see cref="Grr{T}"/> entries. Default init allocates 0 bytes until first add.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMap<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size0, Stack0<int>, Stack0<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size0, Stack0<int>, Stack0<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Heap-only Robin-Hood hash map backed by <see cref="SingleBackingArray{T}"/> (fastest random access; refs invalidate on resize).</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMapSingleArray<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size0, Stack0<int>, Stack0<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMapSingleArray(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size0, Stack0<int>, Stack0<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Hybrid map keeping up to 4 entries inline on stack; heap overflow in stable-ref <see cref="Grr{T}"/>. Default init allocates 0 bytes on heap.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMap4<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size4, Stack4<int>, Stack4<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap4(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size4, Stack4<int>, Stack4<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Hybrid map keeping up to 8 entries inline on stack; heap overflow in stable-ref <see cref="Grr{T}"/>. Default init allocates 0 bytes on heap.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMap8<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size8, Stack8<int>, Stack8<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap8(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size8, Stack8<int>, Stack8<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Hybrid map keeping up to 16 entries inline on stack; heap overflow in stable-ref <see cref="Grr{T}"/>. Default init allocates 0 bytes on heap.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMap16<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size16, Stack16<int>, Stack16<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap16(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size16, Stack16<int>, Stack16<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Hybrid map keeping up to 32 entries inline on stack; heap overflow in stable-ref <see cref="Grr{T}"/>. Default init allocates 0 bytes on heap.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMap32<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size32, Stack32<int>, Stack32<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap32(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size32, Stack32<int>, Stack32<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Hybrid map keeping up to 64 entries inline on stack; heap overflow in stable-ref <see cref="Grr{T}"/>. Default init allocates 0 bytes on heap.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMap64<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size64, Stack64<int>, Stack64<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap64(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size64, Stack64<int>, Stack64<SmallMap.Entry<K, V>>, Grr<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Hybrid map keeping up to 4 entries inline on stack; heap overflow in a single growing array (fastest lookup; refs invalidate on resize).</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMap4SingleArray<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size4, Stack4<int>, Stack4<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap4SingleArray(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size4, Stack4<int>, Stack4<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Hybrid map keeping up to 8 entries inline on stack; heap overflow in a single growing array (fastest lookup; refs invalidate on resize).</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMap8SingleArray<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size8, Stack8<int>, Stack8<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap8SingleArray(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size8, Stack8<int>, Stack8<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Hybrid map keeping up to 16 entries inline on stack; heap overflow in a single growing array (fastest lookup; refs invalidate on resize).</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMap16SingleArray<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size16, Stack16<int>, Stack16<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap16SingleArray(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size16, Stack16<int>, Stack16<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Hybrid map keeping up to 32 entries inline on stack; heap overflow in a single growing array (fastest lookup; refs invalidate on resize).</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMap32SingleArray<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size32, Stack32<int>, Stack32<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap32SingleArray(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size32, Stack32<int>, Stack32<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Hybrid map keeping up to 64 entries inline on stack; heap overflow in a single growing array (fastest lookup; refs invalidate on resize).</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallMap64SingleArray<K, V, TEq> : IReadOnlyCollection<SmallMap.Entry<K, V>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size64, Stack64<int>, Stack64<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>> Map;
+    /// <summary>Pre-allocates metadata and heap storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallMap64SingleArray(uint capacity) => Map = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Map.Count;
+    /// <summary>Current capacity.</summary>
+    public int Capacity => Map.Capacity;
+    /// <summary>Adds or updates the value for <paramref name="key"/>; returns <see langword="true"/> if an existing entry was updated.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool AddOrUpdate(K key, in V value) => SmallMap.AddOrUpdate(ref Map, key, in value);
+    /// <summary>Adds <paramref name="key"/> with <paramref name="value"/> only if absent; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryAdd(K key, in V value) => SmallMap.TryAdd(ref Map, key, in value);
+    /// <summary>Adds or gets a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddOrGetValueRef(K key, out bool found) => ref Map.AddOrGetEntryRef(key, out found).Value;
+    /// <summary>Appends a key known to be absent and returns a mutable value ref.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V AddSureAbsentDefaultAndGetRef(K key) => ref Map.AddSureAbsentDefaultEntryAndGetRef(key).Value;
+    /// <summary>Returns a ref to a guaranteed-present entry by its index.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref SmallMap.Entry<K, V> GetSurePresentEntryRef(int entryIndex) => ref Map.GetSurePresentEntryRef(entryIndex);
+    /// <summary>Tries to get a mutable value ref for <paramref name="key"/>.</summary>
+    [UnscopedRef] [MethodImpl((MethodImplOptions)256)] public ref V TryGetValueRef(K key, out bool found) => ref SmallMap.TryGetValueRef(ref Map, key, out found);
+    /// <summary>Tries to get the value for <paramref name="key"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryGetValue(K key, out V value) => SmallMap.TryGetValue(ref Map, key, out value);
+    /// <summary>Gets the value for <paramref name="key"/> or <paramref name="defaultValue"/>.</summary>
+    [MethodImpl((MethodImplOptions)256)] public V GetValueOrDefault(K key, V defaultValue = default) => SmallMap.GetValueOrDefault(ref Map, key, defaultValue);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool ContainsKey(K key) => Map.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Map.TryRemove(key);
+    /// <summary>Removes <paramref name="key"/> if present and outputs its removed value.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key, out V value) { if (Map.TryRemove(key, out var e)) { value = e.Value; return true; } value = default; return false; }
+    /// <summary>Clears all entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Map.Clear();
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K, V>, TEq, Size64, Stack64<int>, Stack64<SmallMap.Entry<K, V>>, SingleBackingArray<SmallMap.Entry<K, V>>>.Enumerator GetEnumerator() => Map.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K, V>> IEnumerable<SmallMap.Entry<K, V>>.GetEnumerator() => Map.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Map.GetEnumerator();
+}
+
+/// <summary>Heap-only hash set backed by stable-ref <see cref="Grr{T}"/>. Default init allocates 0 bytes until first add.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallSet<K, TEq> : IReadOnlyCollection<SmallMap.Entry<K>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying set map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K>, TEq, Size0, Stack0<int>, Stack0<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>> Set;
+    /// <summary>Pre-allocates storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallSet(uint capacity) => Set = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Set.Count;
+    /// <summary>Adds <paramref name="key"/>; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Add(K key) => SmallMap.Add(ref Set, key);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is in the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains(K key) => Set.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Set.TryRemove(key);
+    /// <summary>Clears the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Set.Clear();
+    /// <summary>Copies live keys into a new array.</summary>
+    public K[] ToArray() { var n = Set.Count; if (n == 0) return Array.Empty<K>(); var arr = new K[n]; var i = 0; foreach (var e in Set) arr[i++] = e.Key; return arr; }
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K>, TEq, Size0, Stack0<int>, Stack0<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>>.Enumerator GetEnumerator() => Set.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K>> IEnumerable<SmallMap.Entry<K>>.GetEnumerator() => Set.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Set.GetEnumerator();
+}
+
+/// <summary>Hybrid set keeping up to 4 keys inline on stack; heap overflow in stable-ref <see cref="Grr{T}"/>.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallSet4<K, TEq> : IReadOnlyCollection<SmallMap.Entry<K>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying set map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K>, TEq, Size4, Stack4<int>, Stack4<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>> Set;
+    /// <summary>Pre-allocates storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallSet4(uint capacity) => Set = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Set.Count;
+    /// <summary>Adds <paramref name="key"/>; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Add(K key) => SmallMap.Add(ref Set, key);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is in the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains(K key) => Set.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Set.TryRemove(key);
+    /// <summary>Clears the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Set.Clear();
+    /// <summary>Copies live keys into a new array.</summary>
+    public K[] ToArray() { var n = Set.Count; if (n == 0) return Array.Empty<K>(); var arr = new K[n]; var i = 0; foreach (var e in Set) arr[i++] = e.Key; return arr; }
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K>, TEq, Size4, Stack4<int>, Stack4<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>>.Enumerator GetEnumerator() => Set.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K>> IEnumerable<SmallMap.Entry<K>>.GetEnumerator() => Set.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Set.GetEnumerator();
+}
+
+/// <summary>Hybrid set keeping up to 8 keys inline on stack; heap overflow in stable-ref <see cref="Grr{T}"/>.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallSet8<K, TEq> : IReadOnlyCollection<SmallMap.Entry<K>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying set map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K>, TEq, Size8, Stack8<int>, Stack8<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>> Set;
+    /// <summary>Pre-allocates storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallSet8(uint capacity) => Set = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Set.Count;
+    /// <summary>Adds <paramref name="key"/>; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Add(K key) => SmallMap.Add(ref Set, key);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is in the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains(K key) => Set.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Set.TryRemove(key);
+    /// <summary>Clears the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Set.Clear();
+    /// <summary>Copies live keys into a new array.</summary>
+    public K[] ToArray() { var n = Set.Count; if (n == 0) return Array.Empty<K>(); var arr = new K[n]; var i = 0; foreach (var e in Set) arr[i++] = e.Key; return arr; }
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K>, TEq, Size8, Stack8<int>, Stack8<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>>.Enumerator GetEnumerator() => Set.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K>> IEnumerable<SmallMap.Entry<K>>.GetEnumerator() => Set.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Set.GetEnumerator();
+}
+
+/// <summary>Hybrid set keeping up to 16 keys inline on stack; heap overflow in stable-ref <see cref="Grr{T}"/>.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallSet16<K, TEq> : IReadOnlyCollection<SmallMap.Entry<K>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying set map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K>, TEq, Size16, Stack16<int>, Stack16<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>> Set;
+    /// <summary>Pre-allocates storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallSet16(uint capacity) => Set = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Set.Count;
+    /// <summary>Adds <paramref name="key"/>; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Add(K key) => SmallMap.Add(ref Set, key);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is in the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains(K key) => Set.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Set.TryRemove(key);
+    /// <summary>Clears the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Set.Clear();
+    /// <summary>Copies live keys into a new array.</summary>
+    public K[] ToArray() { var n = Set.Count; if (n == 0) return Array.Empty<K>(); var arr = new K[n]; var i = 0; foreach (var e in Set) arr[i++] = e.Key; return arr; }
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K>, TEq, Size16, Stack16<int>, Stack16<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>>.Enumerator GetEnumerator() => Set.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K>> IEnumerable<SmallMap.Entry<K>>.GetEnumerator() => Set.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Set.GetEnumerator();
+}
+
+/// <summary>Hybrid set keeping up to 32 keys inline on stack; heap overflow in stable-ref <see cref="Grr{T}"/>.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallSet32<K, TEq> : IReadOnlyCollection<SmallMap.Entry<K>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying set map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K>, TEq, Size32, Stack32<int>, Stack32<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>> Set;
+    /// <summary>Pre-allocates storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallSet32(uint capacity) => Set = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Set.Count;
+    /// <summary>Adds <paramref name="key"/>; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Add(K key) => SmallMap.Add(ref Set, key);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is in the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains(K key) => Set.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Set.TryRemove(key);
+    /// <summary>Clears the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Set.Clear();
+    /// <summary>Copies live keys into a new array.</summary>
+    public K[] ToArray() { var n = Set.Count; if (n == 0) return Array.Empty<K>(); var arr = new K[n]; var i = 0; foreach (var e in Set) arr[i++] = e.Key; return arr; }
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K>, TEq, Size32, Stack32<int>, Stack32<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>>.Enumerator GetEnumerator() => Set.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K>> IEnumerable<SmallMap.Entry<K>>.GetEnumerator() => Set.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Set.GetEnumerator();
+}
+
+/// <summary>Hybrid set keeping up to 64 keys inline on stack; heap overflow in stable-ref <see cref="Grr{T}"/>.</summary>
+[DebuggerDisplay("Count = {Count}")]
+public struct SmallSet64<K, TEq> : IReadOnlyCollection<SmallMap.Entry<K>> where TEq : struct, IEq<K>
+{
+    /// <summary>Underlying set map struct.</summary>
+    public SmallMap<K, SmallMap.Entry<K>, TEq, Size64, Stack64<int>, Stack64<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>> Set;
+    /// <summary>Pre-allocates storage for at least <paramref name="capacity"/> slots.</summary>
+    public SmallSet64(uint capacity) => Set = new(capacity);
+    /// <inheritdoc/>
+    public int Count => Set.Count;
+    /// <summary>Adds <paramref name="key"/>; returns <see langword="true"/> if newly added.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Add(K key) => SmallMap.Add(ref Set, key);
+    /// <summary>Returns <see langword="true"/> if <paramref name="key"/> is in the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool Contains(K key) => Set.ContainsKey(key);
+    /// <summary>Removes <paramref name="key"/> if present.</summary>
+    [MethodImpl((MethodImplOptions)256)] public bool TryRemove(K key) => Set.TryRemove(key);
+    /// <summary>Clears the set.</summary>
+    [MethodImpl((MethodImplOptions)256)] public void Clear() => Set.Clear();
+    /// <summary>Copies live keys into a new array.</summary>
+    public K[] ToArray() { var n = Set.Count; if (n == 0) return Array.Empty<K>(); var arr = new K[n]; var i = 0; foreach (var e in Set) arr[i++] = e.Key; return arr; }
+    /// <summary>Returns a struct enumerator over live entries.</summary>
+    [MethodImpl((MethodImplOptions)256)] public SmallMap<K, SmallMap.Entry<K>, TEq, Size64, Stack64<int>, Stack64<SmallMap.Entry<K>>, Grr<SmallMap.Entry<K>>>.Enumerator GetEnumerator() => Set.GetEnumerator();
+    IEnumerator<SmallMap.Entry<K>> IEnumerable<SmallMap.Entry<K>>.GetEnumerator() => Set.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => Set.GetEnumerator();
+}
+
+#endregion
+
+}
+
+#if !NET7_0_OR_GREATER && !NO_UNSCOPED_REF_POLYFILL
+namespace System.Diagnostics.CodeAnalysis
+{
+    [AttributeUsage(AttributeTargets.Method | AttributeTargets.Property | AttributeTargets.Parameter, AllowMultiple = false, Inherited = false)]
+    internal sealed class UnscopedRefAttribute : Attribute { }
+}
+#endif
 
 #nullable restore

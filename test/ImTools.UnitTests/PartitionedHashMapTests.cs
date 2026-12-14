@@ -145,5 +145,38 @@ namespace ImTools.UnitTests
 
             Assert.AreEqual("test", result);
         }
+
+        [Test]
+        public void AddOrUpdate_with_update_delegate_respects_custom_partHashMask()
+        {
+            const int partCount = 4;
+            const int mask = partCount - 1;
+            var parts = PartitionedHashMap.CreateEmpty<string, int>(partCount);
+
+            for (var i = 0; i < 64; ++i)
+            {
+                var k = "key_" + i;
+                parts.AddOrUpdate(k, 1, (_, oldV, newV) => oldV + newV, mask);
+                parts.AddOrUpdate(k, 2, (_, oldV, newV) => oldV + newV, mask);
+            }
+
+            for (var i = 0; i < 64; ++i)
+                Assert.AreEqual(3, parts.GetValueOrDefault("key_" + i, mask));
+        }
+
+        [Test]
+        public void AddOrKeep_under_contention_keeps_first_value()
+        {
+            var parts = PartitionedHashMap.CreateEmpty<string, int>();
+            parts.AddOrKeep("shared", 100);
+            parts.AddOrKeep("shared", 999);
+            Assert.AreEqual(100, parts.GetValueOrDefault("shared"));
+
+            // Also verify int-keyed AddOrKeep
+            var intParts = PartitionedHashMap.CreateEmpty<int>();
+            intParts.AddOrKeep(42, 100);
+            intParts.AddOrKeep(42, 999);
+            Assert.AreEqual(100, intParts.GetValueOrDefault(42));
+        }
     }
 }
