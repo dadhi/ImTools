@@ -582,4 +582,162 @@ public class UnifiedSmallMapTests
         rmap = rmap.RemoveByReferenceEquals(k2);
         Assert.IsFalse(rmap.Contains(k2.GetHashCode(), k2, default(ObjectRefEq<object>)));
     }
+
+    private struct Byte3
+    {
+        public byte A, B, C;
+        public Byte3(byte a, byte b, byte c) { A = a; B = b; C = c; }
+    }
+
+    [Test]
+    public void Stack64_and_SmallList32_SmallList64_work_across_boundaries()
+    {
+        // Stack64 with odd-sized struct and reference type
+        Stack64<Byte3> sb = default;
+        Stack64<string> ss = default;
+        for (var i = 0; i < 64; ++i)
+        {
+            sb[i] = new Byte3((byte)i, (byte)(i + 1), (byte)(i + 2));
+            ss[i] = "s" + i;
+        }
+        for (var i = 0; i < 64; ++i)
+        {
+            var b = sb.GetSurePresentRef(i);
+            Assert.AreEqual((byte)i, b.A);
+            Assert.AreEqual((byte)(i + 2), b.C);
+            Assert.AreEqual("s" + i, ss[i]);
+        }
+        Assert.Throws<IndexOutOfRangeException>(() => _ = sb[-1]);
+        Assert.Throws<IndexOutOfRangeException>(() => _ = sb[64]);
+#if NET8_0_OR_GREATER
+        Assert.AreEqual(64, sb.AsSpan().Length);
+        Assert.AreEqual("s63", ss.AsSpan()[63]);
+#endif
+
+        // SmallList32: stack (32) + heap overflow (50) + CopyToArray + Sort
+        SmallList32<int> l32 = default;
+        for (var i = 31; i >= 0; --i)
+            l32.Add(i);
+        Assert.AreEqual(32, l32.Count);
+        Assert.IsNull(l32.List.Rest);
+        l32.Sort(default(DefaultCompare<int>));
+        CollectionAssert.AreEqual(Enumerable.Range(0, 32).ToArray(), l32.ToArray());
+
+        for (var i = 49; i >= 32; --i)
+            l32.Add(i);
+        Assert.AreEqual(50, l32.Count);
+        Assert.IsNotNull(l32.List.Rest);
+        l32.Sort(default(DefaultCompare<int>));
+        CollectionAssert.AreEqual(Enumerable.Range(0, 50).ToArray(), l32.ToArray());
+
+        // SmallList64: stack-only SortLarge (48 items > 32, <= 64, zero heap overflow) + overflow (80 items)
+        SmallList64<int> l64 = default;
+        for (var i = 47; i >= 0; --i)
+            l64.Add(i);
+        Assert.AreEqual(48, l64.Count);
+        Assert.IsNull(l64.List.Rest);
+        l64.Sort(default(DefaultCompare<int>));
+        CollectionAssert.AreEqual(Enumerable.Range(0, 48).ToArray(), l64.ToArray());
+
+        for (var i = 79; i >= 48; --i)
+            l64.Add(i);
+        Assert.AreEqual(80, l64.Count);
+        Assert.IsNotNull(l64.List.Rest);
+        l64.Sort(default(DefaultCompare<int>));
+        CollectionAssert.AreEqual(Enumerable.Range(0, 80).ToArray(), l64.ToArray());
+
+        l64.FilterInPlace(static x => x % 10 == 0);
+        CollectionAssert.AreEqual(new[] { 0, 10, 20, 30, 40, 50, 60, 70 }, l64.ToArray());
+        l64.Clear();
+        Assert.AreEqual(0, l64.Count);
+    }
+
+    [Test]
+    public void SmallMap32_SmallMap64_SingleArray_and_SmallSet32_64_work_across_simd_and_heap_boundaries()
+    {
+        // Specifically verify SIMD masks at exact boundary counts: 1, 31, 32, 33, 63, 64, 65, 130
+        SmallMap32<int, string, IntEq> m32 = default;
+        SmallMap32SingleArray<int, string, IntEq> m32s = default;
+        SmallMap64<int, string, IntEq> m64 = default;
+        SmallMap64SingleArray<int, string, IntEq> m64s = default;
+        SmallMap4SingleArray<int, string, IntEq> m4s = default;
+        SmallMap8SingleArray<int, string, IntEq> m8s = default;
+        SmallSet32<int, IntEq> s32 = default;
+        SmallSet64<int, IntEq> s64 = default;
+
+        for (var i = 0; i < 130; ++i)
+        {
+            var val = "v" + i;
+            Assert.IsTrue(m32.TryAdd(i, val));
+            Assert.IsTrue(m32s.TryAdd(i, val));
+            Assert.IsTrue(m64.TryAdd(i, val));
+            Assert.IsTrue(m64s.TryAdd(i, val));
+            Assert.IsTrue(m4s.TryAdd(i, val));
+            Assert.IsTrue(m8s.TryAdd(i, val));
+            Assert.IsTrue(s32.Add(i));
+            Assert.IsTrue(s64.Add(i));
+
+            // Check stack vs heap boundary invariants
+            if (i < 32)
+            {
+                Assert.IsNull(m32.Map.PackedMetadata);
+                Assert.IsNull(s32.Set.PackedMetadata);
+            }
+            if (i < 64)
+            {
+                Assert.IsNull(m64.Map.PackedMetadata);
+                Assert.IsNull(s64.Set.PackedMetadata);
+            }
+
+            // At critical boundary counts, verify every inserted key hits and absent keys miss
+            if (i == 0 || i == 30 || i == 31 || i == 32 || i == 62 || i == 63 || i == 64 || i == 129)
+            {
+                for (var j = 0; j <= i; ++j)
+                {
+                    var expected = "v" + j;
+                    Assert.AreEqual(expected, m32.GetValueOrDefault(j));
+                    Assert.AreEqual(expected, m32s.GetValueOrDefault(j));
+                    Assert.AreEqual(expected, m64.GetValueOrDefault(j));
+                    Assert.AreEqual(expected, m64s.GetValueOrDefault(j));
+                    Assert.AreEqual(expected, m4s.GetValueOrDefault(j));
+                    Assert.AreEqual(expected, m8s.GetValueOrDefault(j));
+                    Assert.IsTrue(s32.Contains(j));
+                    Assert.IsTrue(s64.Contains(j));
+                }
+                Assert.IsFalse(m32.ContainsKey(i + 1));
+                Assert.IsFalse(m64.ContainsKey(i + 1));
+                Assert.IsFalse(s32.Contains(i + 1));
+                Assert.IsFalse(s64.Contains(i + 1));
+            }
+        }
+
+        // Verify TryRemove on stack for SmallMap32 and SmallMap64 with colliding hashes
+        SmallMap32<int, int, TinyHashEq> cm32 = default;
+        SmallMap64<int, int, TinyHashEq> cm64 = default;
+        for (var i = 0; i < 64; ++i)
+        {
+            if (i < 32) cm32.AddOrUpdate(i, i * 10);
+            cm64.AddOrUpdate(i, i * 10);
+        }
+        Assert.IsNull(cm32.Map.PackedMetadata);
+        Assert.IsNull(cm64.Map.PackedMetadata);
+        Assert.IsTrue(cm32.TryRemove(31, out var r31) && r31 == 310);
+        Assert.IsFalse(cm32.ContainsKey(31));
+        Assert.AreEqual(31, cm32.Count);
+        Assert.IsTrue(cm64.TryRemove(63, out var r63) && r63 == 630);
+        Assert.IsTrue(cm64.TryRemove(0, out var r0) && r0 == 0);
+        Assert.IsFalse(cm64.ContainsKey(63));
+        Assert.IsFalse(cm64.ContainsKey(0));
+        Assert.AreEqual(62, cm64.Count);
+        Assert.AreEqual(320, cm64.GetValueOrDefault(32));
+        Assert.AreEqual(620, cm64.GetValueOrDefault(62));
+
+        // Verify TryRemove on heap + ToArray
+        Assert.IsTrue(m64.TryRemove(64, out var rem64) && rem64 == "v64");
+        Assert.IsFalse(m64.ContainsKey(64));
+        Assert.AreEqual(129, m64.Count);
+        Assert.AreEqual(130, s64.ToArray().Length);
+        Assert.IsTrue(s64.TryRemove(63));
+        Assert.AreEqual(129, s64.Count);
+    }
 }

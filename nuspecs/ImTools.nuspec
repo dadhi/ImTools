@@ -24,14 +24,14 @@
 
 ### Breaking changes
 
-- `SmallMap4<K, V, TEq, TEntries>` (4 type parameters) is replaced by `SmallMap4<K, V, TEq>` (3 type parameters, backed by stable-ref `Grr<T>` by default). Use `SmallMap<K, SmallMap.Entry<K, V>, TEq, Stack4<SmallMap.Entry<K, V>>, TEntries>`, `SmallMapSingleArray`, or `SmallMap16SingleArray` when custom or single-array backing storage is needed.
+- `SmallMap4<K, V, TEq, TEntries>` (4 type parameters) is replaced by `SmallMap4<K, V, TEq>` (3 type parameters, backed by stable-ref `Grr<T>` by default). Use `SmallMap<K, SmallMap.Entry<K, V>, TEq, TStackCap, TStackHashes, TStackEntries, THeapEntries>`, `SmallMapSingleArray`, or `SmallMap4/8/16/32/64SingleArray` when custom or single-array backing storage is needed.
 - Moved experimental `HSmallMap` out of `ImTools` into tests.
 - Updated target frameworks to `net11.0;net10.0;net8.0;net472;netstandard2.1` (added `net10.0` and `net11.0`, removed `net7.0`).
 
 ### New features & unified source of truth
 
-- Unified `SmallMap` / `SmallMap4/8/16` / `SmallSet` / `SmallSet4/8/16` with 32-bit Robin Hood metadata (5 probe bits + 27 hash/index bits), SIMD (`Vector256`/`Vector128`) inline stack lookup, `TryAdd`/`TryRemove(key, out value)`/`GetSurePresentEntryRef`, and `Grr<T>` stable-reference segmented storage (zero entry copying on resize).
-- Added `Grr<T>` and `SmallGrr<T, TStack>` (branchless O(1) segmented growable array with stable `ref` across growth), `SmallList<T>`, `SmallList2/4/8/16<T>` (with zero-alloc `Sort<TCompare>`, `FilterInPlace`, `Contains`, `Truncate`, `CopyToArray`), `Stack0/2/4/8/16/32<T>`, and `ProvidedArrayPool<T, TClearItems>`.
+- Unified `SmallMap` / `SmallMap4/8/16/32/64` / `SmallMap4/8/16/32/64SingleArray` / `SmallSet` / `SmallSet4/8/16/32/64` with 32-bit Robin Hood metadata (5 probe bits + 27 hash/index bits), SIMD (`Vector256`/`Vector128`) inline stack lookup up to 64 entries, `TryAdd`/`TryRemove(key, out value)`/`GetSurePresentEntryRef`, and `Grr<T>` stable-reference segmented storage (zero entry copying on resize).
+- Added `Grr<T>` and `SmallGrr<T, TStack>` (branchless O(1) segmented growable array with stable `ref` across growth), `SmallList<T>`, `SmallList2/4/8/16/32/64<T>` (with zero-alloc `Sort<TCompare>`, `FilterInPlace`, `Contains`, `Truncate`, `CopyToArray`), `Stack0/2/4/8/16/32/64<T>`, `Size0..Size64`, and `ProvidedArrayPool<T, TClearItems>`.
 - Unified `ImHashMap` and `PartitionedHashMap` key equality on `IEq<K>` (zero generic virtual calls, preserving 100% of existing `*ByReferenceEquals` / default public APIs while enabling custom `TEq` comparers such as `StringEq`, `StringIgnoreCaseEq`, `EquatableEq<K>`, `RefEq<K>`, `ObjectRefEq<K>`, `LongEq`, `UIntEq`, `GoldenIntEq`, `UShortEq`).
 - Coalesced helpers from `FastExpressionCompiler` and `DryIoc` (`MatchOp`/`IsOp`/`MapOp`/`StVal`, `ArrayTools`, `Ref.Swap`, `ImHashMap.ForEach`/`AddOrUpdate<K, V, R>`, `EntryWithHash`) into named `#region` blocks with `BuildScripts/SyncImToolsSlice.ps1` for downstream slicing.
 
